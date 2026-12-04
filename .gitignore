@@ -5,6 +5,8 @@
 # Local configuration / credentials
 .env
 .env.*
+bridge-config.json
+bridge/.state/
 *.pem
 *.key
 

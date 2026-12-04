@@ -1,44 +1,13 @@
 # 隐私政策 / Privacy Policy
 
-**适用项目：** Page Auto Bottom（页面每分钟滚到底）Chrome 扩展
-**更新日期：** 2026-10-28
+更新日期：2026-12-04 · 适用版本：2.0.25.13
 
-## 简要说明
+本扩展面向 ChatGPT，使用 Chrome 本地存储保存设置、窗口及任务状态。上下文接续和恢复功能可能读取、保存对话文本并将接续内容提交给 ChatGPT。请勿在包含不适合接续的敏感信息的对话中开启这些功能。
 
-本扩展只在你的浏览器中运行，不要求注册或登录，不提供云端服务，不包含统计分析或广告代码，也不会向开发者或第三方发送数据。
+可选桥接通过 127.0.0.1 与本机服务交换任务及结果数据，使用本地令牌认证。CLI 归档功能可能将对话和任务记录写入本地文件。桥接配置、令牌及归档数据不应上传到公开仓库。项目不提供云端桥接服务。
 
-## 本地保存什么
+关闭相关功能可停止其后续操作；卸载扩展可清除浏览器中的扩展存储。本地桥接配置和归档文件需要另行清理。ChatGPT 的数据处理适用其自身政策。
 
-- 你手动开启或关闭自动滚动的页面标识（协议、域名、路径）和开关值。
-- 查询参数、URL 锚点不用于保存开关。
-- 设置使用 `chrome.storage.local` 存储在当前浏览器内；相同页面的多个标签共享这份设置。
+The extension stores settings and task state locally. Continuation and recovery may read and retain conversation text and submit continuation content to ChatGPT. The optional authenticated loopback bridge exchanges task data locally; CLI archival may retain local records. Keep configuration, tokens and archives private. Disable features to stop subsequent operations; uninstalling clears extension storage, while bridge files must be managed separately.
 
-某些页面的网址或路径本身可能包含私人信息；请只在信任的页面开启扩展。
-
-## 页面处理
-
-为找到正确的滚动区域，扩展会在浏览器本地检查页面的 DOM 结构、滚动尺寸和部分元素属性。**不会保存、上传或发送页面文字、对话内容、表单输入、Cookies、账户凭据或浏览记录。**
-
-扩展使用 `chrome.tabs` 向打开的普通网页发送定时消息，但只有已经手动开启的页面才会执行滚动。
-
-## 网络与第三方服务
-
-本项目的当前版本 **没有外部网络请求、遥测、广告或第三方统计服务**。扩展不向维护者传输数据。使用 Chrome、GitHub 等第三方平台时，它们各自的服务政策仍然适用。
-
-## 权限用途
-
-- `storage`：本地保存开关状态。
-- `alarms`：每分钟触发一次检查。
-- `tabs`：与浏览器标签页通信。
-- `scripting`：向已打开但尚未加载扩展脚本的普通网页补充注入脚本。
-- `http://*/*` 和 `https://*/*`：允许在普通网页上识别并操作滚动区域。**获得访问权限并不代表默认开启滚动。**
-
-## 如何控制或清除数据
-
-随时可在扩展弹窗关闭某个页面的自动滚动。卸载扩展可清除其本地保存的扩展数据（具体行为以浏览器为准）。
-
-## 政策变更与联系
-
-后续如改变数据处理方式，会在仓库中更新此文件并说明变更。问题可以在本仓库的 GitHub Issues 中提出；**不要在公开 Issue 中粘贴个人网址、账号、Cookies 或凭据**。
-
-项目主页：https://github.com/aaaneigeideitao-crypto/page-auto-bottom
+请勿在公开 Issue 中提交个人对话、账户凭据或桥接令牌。

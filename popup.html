@@ -3,27 +3,72 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>页面每分钟滚到底</title>
+  <title>AI 辅助</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <main class="container">
-    <h1>页面每分钟滚到底</h1>
-    <p id="page" class="page">正在读取当前页面…</p>
-    <div class="setting">
-      <div>
-        <div class="label">当前页面自动滚动</div>
-        <div id="status" class="status">正在检查…</div>
+  <main class="panel">
+    <header><h1>AI 辅助</h1><span id="version">2.0.25.13</span></header>
+    <section class="controls" aria-label="启停控制">
+      <div class="row all-windows">
+        <span>所有 Chrome GPT 窗口</span>
+        <div class="button-group">
+          <button id="all-start" class="primary" type="button" disabled>全部开始</button>
+          <button id="all-stop" type="button" disabled>全部停止</button>
+        </div>
       </div>
-      <button id="toggle" type="button" role="switch" aria-checked="false" aria-label="当前页面自动滚动" disabled>
-        <span class="thumb"></span>
-      </button>
+      <div class="row execution-controls">
+        <span>对话执行</span>
+        <div class="button-group">
+          <button id="execution-pause" type="button" title="暂停正在执行的对话，并暂停自动续发；已空闲的对话跳过" disabled>全部暂停</button>
+          <button id="execution-resume" type="button" title="向已暂停或空闲的现有对话发送配置提示词；运行中、空对话和手动草稿跳过" disabled>一键继续</button>
+        </div>
+      </div>
+      <div class="row execution-controls">
+        <span>页面刷新</span>
+        <div class="button-group">
+          <button id="refresh-all" type="button" title="刷新所有 Chrome 窗口中的 GPT 标签页" disabled>刷新全部 GPT</button>
+          <button id="refresh-errors" type="button" title="只刷新报错、加载失败或长时间空白的 GPT 标签页" disabled>仅刷新异常</button>
+        </div>
+      </div>
+      <div class="row current-window">
+        <label><input id="current-enabled" type="checkbox" disabled><span>当前窗口</span></label>
+        <span id="window-state" class="muted">读取中…</span>
+      </div>
+    </section>
+    <div class="row heartbeat-row">
+      <label for="heartbeat">全局心跳间隔</label>
+      <div class="heartbeat-input"><input id="heartbeat" type="number" min="0" max="86400" step="1" value="30" inputmode="numeric" disabled><span>秒</span></div>
+      <span class="muted">0 = 持续监测</span>
     </div>
-    <div class="interval">滚动间隔：每 1 分钟，直接到最下方</div>
-    <button id="now" class="now" type="button" disabled>立即滚到底部</button>
-    <p class="help">所有页面默认关闭。只为当前网址开启；同一网址开多个标签页时都会生效，刷新后仍保留设置。</p>
-    <p id="error" class="error" hidden></p>
+    <fieldset id="features" disabled>
+      <legend>当前窗口自动功能</legend>
+      <div class="feature-grid">
+        <label><input type="checkbox" data-feature="scroll" checked><span>滚到底部</span></label>
+        <label><input type="checkbox" data-feature="retry" checked><span>重试 / 再试 / 重置</span></label>
+        <label><input type="checkbox" data-feature="allow" checked><span>允许 / 始终允许</span></label>
+        <label><input type="checkbox" data-feature="login" checked><span>已填登录</span></label>
+        <label><input type="checkbox" data-feature="continue" checked><span>空闲继续</span></label>
+        <label><input type="checkbox" data-feature="carry" checked><span>超长接续</span></label>
+      </div>
+    </fieldset>
+    <section class="prompt-setting">
+      <div class="row prompt-heading"><label for="goal-prompt">继续提示词 · 当前窗口</label><span id="save-status" class="muted" role="status"></span></div>
+      <textarea id="goal-prompt" rows="3" spellcheck="false" aria-label="继续提示词（当前窗口）" disabled></textarea>
+      <details><summary>全局默认提示词</summary>
+        <textarea id="global-prompt" rows="3" aria-label="全局默认提示词" disabled></textarea>
+        <button type="button" id="save-global" disabled>保存全局提示词</button>
+      </details>
+      <p id="completion-rule" class="fixed-rule">固定规则：如果任务全部完成，仅回复“已完成”，不要添加其他文字。</p>
+    </section>
+    <footer class="row">
+      <p id="status" role="status" title="正在读取状态">正在读取状态…</p>
+      <button id="reset-state" type="button" title="清除所有窗口的接续备份和运行记录，按当前页面重新检查">重置全部状态</button>
+      <button id="check-now" type="button" disabled>立即检查</button>
+    </footer>
+    <p id="error" role="alert" hidden></p>
   </main>
+  <script src="core.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

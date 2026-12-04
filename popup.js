@@ -1,111 +1,224 @@
 "use strict";
 
-const toggle = document.getElementById("toggle");
-const status = document.getElementById("status");
-const page = document.getElementById("page");
-const now = document.getElementById("now");
-const error = document.getElementById("error");
+const ui = {
+  version: document.getElementById("version"),
+  allStart: document.getElementById("all-start"),
+  allStop: document.getElementById("all-stop"),
+  executionPause: document.getElementById("execution-pause"),
+  executionResume: document.getElementById("execution-resume"),
+  refreshAll: document.getElementById("refresh-all"),
+  refreshErrors: document.getElementById("refresh-errors"),
+  current: document.getElementById("current-enabled"),
+  windowState: document.getElementById("window-state"),
+  heartbeat: document.getElementById("heartbeat"),
+  features: document.getElementById("features"),
+  prompt: document.getElementById("goal-prompt"),
+  completionRule: document.getElementById("completion-rule"),
+  save: document.getElementById("save-status"),
+  status: document.getElementById("status"),
+  now: document.getElementById("check-now"),
+  error: document.getElementById("error")
+};
 
-let tabId = null;
-let currentKey = null;
-let enabled = false;
-let isWebPage = false;
-
-function showError(message) {
-  error.textContent = message;
-  error.hidden = !message;
-}
-
-function render() {
-  const supported = Boolean(currentKey);
-  toggle.disabled = !supported;
-  toggle.setAttribute("aria-checked", String(enabled));
-  now.disabled = !supported || !enabled;
-  status.textContent = !supported
-    ? (isWebPage ? "暂时无法连接此网页" : "当前页面不支持自动滚动")
-    : enabled ? "已开启 · 每分钟滚到底" : "已关闭（默认）";
-}
-
-async function initialize() {
+const popupTab = chrome.tabs.query({active:true,currentWindow:true}).then(tabs => tabs[0]);
+const globalInput = document.getElementById("global-prompt");
+const globalSave = document.getElementById("save-global");
+let globalDirty = false;
+globalInput.oninput = () => { globalDirty = true; globalSave.textContent = "保存全局提示词"; };
+globalSave.onclick = async () => {
+  const prompt = globalInput.value;
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) throw new Error("找不到当前标签页");
-    tabId = tab.id;
-    let url;
-    try { url = new URL(tab.url); } catch (_) {}
-    isWebPage = Boolean(url && ["http:", "https:"].includes(url.protocol));
-    if (!isWebPage) {
-      page.textContent = tab.title || "当前页面";
-      showError("Chrome 内部页面和扩展页面不支持自动滚动。");
-      render();
-      return;
-    }
+    await enqueue({ type: "AIH_GLOBAL_PROMPT", prompt });
+    if (globalInput.value === prompt) { globalDirty = false; globalSave.textContent = "已保存"; }
+    setError();
+  } catch (error) { setError(error.message); }
+};
+let state = null;
+let busy = false;
+let pendingPrompt = null;
+let promptTimer = null;
+let requestQueue = Promise.resolve();
+let refreshRunning = false;
+let bulkSummary = "";
+let pausing = false;
+let actionSequence = 0;
+let navigationRevision = 0;
 
-    page.textContent = url.origin + url.pathname;
-    let response;
-    try {
-      response = await chrome.tabs.sendMessage(tabId, { type: "AUTO_BOTTOM_GET_PAGE" });
-      if (response?.build !== 2) throw new Error("需要注入新版脚本");
-    } catch (_) {
-      // A ChatGPT tab may have been opened before this extension was installed.
-      try {
-        await chrome.scripting.executeScript({
-          target: { tabId: tabId },
-          files: ["content.js"]
-        });
-        response = await chrome.tabs.sendMessage(tabId, { type: "AUTO_BOTTOM_GET_PAGE" });
-      } catch (_) {
-        showError("这是普通网页，但插件无法连接。请检查扩展的网站访问权限；也可刷新页面重试。");
-        render();
-        return;
-      }
-    }
+function setError(message = "") {
+  ui.error.textContent = message;
+  ui.error.title = message;
+  ui.error.hidden = !message;
+}
 
-    if (!response?.key) {
-      showError("已连接网页，但无法获取当前网址。");
-      render();
-      return;
+function render(next = state) {
+  if (next?.settings) state = next;
+  const settings = state?.settings;
+  const ready = Boolean(settings);
+  const supported = state?.supported === true;
+  const windowReady = ready && supported && Number.isInteger(state.windowId);
+  ui.completionRule.textContent = `固定规则：${AIHelperCore.FIXED_COMPLETION_RULE}`;
+  ui.version.textContent = state?.version || chrome.runtime.getManifest().version;
+  ui.allStart.disabled = busy || !ready;
+  ui.allStop.disabled = busy || !ready;
+  ui.executionPause.disabled = pausing || !ready;
+  ui.executionResume.disabled = pausing || busy || !ready;
+  ui.refreshAll.disabled = pausing || busy || !ready;
+  ui.refreshErrors.disabled = pausing || busy || !ready;
+  ui.current.disabled = busy || !windowReady;
+  if (!busy) ui.current.checked = state?.enabled === true;
+  const independent = settings && Object.prototype.hasOwnProperty.call(settings.windows || {}, String(state.windowId));
+  ui.windowState.textContent = !supported ? "仅 chatgpt.com 有效" : !ready ? "读取中…" : `${state.enabled ? "已开启" : "已停止"} · ${independent ? "独立设置" : "跟随全部"}`;
+  ui.heartbeat.disabled = !ready || busy;
+  ui.features.disabled = !windowReady || busy;
+  ui.prompt.disabled = !windowReady;
+  ui.now.disabled = busy || !windowReady || !state.enabled;
+  globalInput.disabled = globalSave.disabled = !ready;
+  if (ready && !globalDirty) globalInput.value = settings.globalPrompt ?? "";
+  if (ready) {
+    if (!busy && document.activeElement !== ui.heartbeat) ui.heartbeat.value = String(settings.heartbeatSeconds ?? 30);
+    for (const field of document.querySelectorAll("[data-feature]")) {
+      if (!busy) field.checked = settings.features?.[field.dataset.feature] !== false;
     }
-    currentKey = response.key;
-    page.textContent = response.url || page.textContent;
-    const stored = await chrome.storage.local.get(currentKey);
-    enabled = stored[currentKey] === true;
-    render();
-    showError("");
-  } catch (_) {
-    render();
-    showError("无法读取当前标签页，请关闭插件窗口后重试。");
+    if (!busy && document.activeElement !== ui.prompt && pendingPrompt === null) ui.prompt.value = settings.windowPrompt || "";
+    ui.prompt.placeholder = "留空使用全局提示词：" + (settings.globalPrompt || "");
+  }
+  const currentPageMessage = state?.status?.code === "load-error" ? state.status.message : state?.loading ? "正在读取当前页面…" : "";
+  const message = bulkSummary || currentPageMessage || (!ready ? "正在读取状态…" : settings.executionPaused ? "全部对话已暂停，等待一键继续" : !supported ? "当前页不支持，仅在 ChatGPT 对话中运行" : !state.enabled ? (state.status?.code === "completed" ? "已完成，当前窗口已停止" : state.status?.message?.includes("已收到回复") ? "当前窗口已停止 · 已收到回复" : "当前窗口已停止") : state.status?.message || (settings.heartbeatSeconds === 0 ? "持续监测中" : `等待检查 · 每 ${settings.heartbeatSeconds ?? 30} 秒`));
+  ui.status.textContent = message;
+  ui.status.title = message;
+}
+
+function enqueue(message, sequence = actionSequence) {
+  const operation = requestQueue.catch(() => {}).then(async () => {
+    const revision = navigationRevision;
+    const tab = await popupTab;
+    const response = await chrome.runtime.sendMessage({...message, tabId:tab?.id, windowId:tab?.windowId});
+    if (!response?.ok) throw new Error(response?.error || "操作失败，请重新打开插件");
+    if (response.bulk?.message && sequence === actionSequence) bulkSummary = response.bulk.message;
+    if (response.settings) render(revision === navigationRevision ? response : state);
+    return response;
+  });
+  requestQueue = operation;
+  return operation;
+}
+
+async function savePrompt() {
+  clearTimeout(promptTimer);
+  promptTimer = null;
+  if (pendingPrompt === null) return true;
+  const value = pendingPrompt;
+  ui.save.textContent = "保存中…";
+  try {
+    await enqueue({ type: "AIH_PATCH", patch: { prompt: value } });
+    if (pendingPrompt === value) {
+      pendingPrompt = null;
+      ui.save.textContent = "已保存";
+    }
+    setError();
+    return true;
+  } catch (error) {
+    ui.save.textContent = "保存失败";
+    setError(error.message);
+    return false;
   }
 }
 
-toggle.addEventListener("click", async () => {
-  if (!currentKey) return;
-  toggle.disabled = true;
-  const next = !enabled;
-  try {
-    await chrome.storage.local.set({ [currentKey]: next });
-    enabled = next;
-    showError("");
-  } catch (_) {
-    showError("保存失败，请重新打开插件再试。");
-  } finally {
-    render();
-  }
-});
-
-now.addEventListener("click", async () => {
-  if (!enabled || !tabId) return;
-  try {
-    await chrome.tabs.sendMessage(tabId, { type: "AUTO_BOTTOM_NOW" });
-  } catch (_) {
-    showError("页面可能已刷新，请刷新后再试。");
-  }
-});
-
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local" || !currentKey || !changes[currentKey]) return;
-  enabled = changes[currentKey].newValue === true;
+async function act(message) {
+  if (busy) return;
+  const sequence = ++actionSequence;
+  bulkSummary = "";
+  busy = true;
   render();
-});
+  if (message.type === "AIH_NOW") { ui.status.textContent = "正在立即检查…"; ui.status.title = "正在立即检查…"; }
+  try {
+    const stopping = ((message.type === "AIH_ALL" || message.type === "AIH_WINDOW") && message.enabled === false) || (message.type === "AIH_EXECUTION_ALL" && message.action === "pause");
+    if (!stopping && !(await savePrompt())) throw new Error("提示词尚未保存，请保存成功后再开始");
+    await enqueue(message, sequence);
+    setError();
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    busy = false;
+    render();
+  }
+}
 
-void initialize();
+async function pauseAll() {
+  if (pausing) return;
+  const sequence = ++actionSequence;
+  const revision = navigationRevision;
+  pausing = true;
+  bulkSummary = "正在暂停…";
+  render();
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "AIH_EXECUTION_ALL", action: "pause" });
+    if (!response?.ok) throw new Error(response?.error || "暂停失败");
+    if (sequence === actionSequence) bulkSummary = response.bulk?.message || "全部对话已暂停";
+    render(revision === navigationRevision ? response : state);
+    setError();
+  } catch (error) {
+    if (sequence === actionSequence) bulkSummary = "";
+    setError(error.message);
+  } finally {
+    pausing = false;
+    render();
+  }
+}
+
+ui.allStart.addEventListener("click", () => act({ type: "AIH_ALL", enabled: true }));
+ui.allStop.addEventListener("click", () => act({ type: "AIH_ALL", enabled: false }));
+ui.executionPause.addEventListener("click", pauseAll);
+ui.executionResume.addEventListener("click", () => act({ type: "AIH_EXECUTION_ALL", action: "resume" }));
+ui.refreshAll.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mode: "all" }));
+ui.refreshErrors.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mode: "errors" }));
+ui.current.addEventListener("change", () => act({ type: "AIH_WINDOW", windowId: state?.windowId, enabled: ui.current.checked }));
+ui.now.addEventListener("click", () => act({ type: "AIH_NOW" }));
+ui.heartbeat.addEventListener("change", () => {
+  const value = Number(ui.heartbeat.value);
+  if (ui.heartbeat.value === "" || !Number.isInteger(value) || value < 0 || value > 86400) {
+    setError("心跳请输入 0–86400 的整数秒");
+    return;
+  }
+  void act({ type: "AIH_GLOBAL_HEARTBEAT", heartbeatSeconds: value });
+});
+for (const field of document.querySelectorAll("[data-feature]")) {
+  field.addEventListener("change", () => act({ type: "AIH_PATCH", patch: { features: { [field.dataset.feature]: field.checked } } }));
+}
+ui.prompt.addEventListener("input", () => {
+  pendingPrompt = ui.prompt.value;
+  ui.save.textContent = "未保存";
+  clearTimeout(promptTimer);
+  promptTimer = setTimeout(savePrompt, 180);
+});
+ui.prompt.addEventListener("blur", () => { void savePrompt(); });
+addEventListener("pagehide", () => { void savePrompt(); });
+
+async function refresh() {
+  if (refreshRunning || busy) return;
+  refreshRunning = true;
+  try {
+    await enqueue({ type: "AIH_STATE" });
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    refreshRunning = false;
+  }
+}
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (tabId !== state?.tabId || (!change.url && !change.status)) return;
+  if (change.url || change.status === "loading") {
+    navigationRevision++;
+    bulkSummary = "";
+    render({ ...state, loading: true, status: null });
+  }
+  void refresh();
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && Object.keys(changes).some((key) => key.startsWith("ai-helper:v2:"))) void refresh();
+});
+setInterval(refresh, 1500);
+render();
+void refresh();
+
+document.getElementById("reset-state").onclick = () => act({ type: "AIH_RESET_STATE" });

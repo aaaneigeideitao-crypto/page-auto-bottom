@@ -20,6 +20,10 @@ jobs:
           node --check background.js
           node --check content.js
           node --check popup.js
+          node --check core.js
+          node --check bridge-client.js
+          node --check bridge/server.mjs
+          node --check bridge/cli.mjs
       - name: Validate Chrome manifest and referenced files
         run: |
-          node -e "const fs=require('node:fs'); const m=JSON.parse(fs.readFileSync('manifest.json','utf8')); if(m.manifest_version!==3) throw Error('Manifest V3 is required'); for(const f of ['popup.html','popup.css','popup.js','background.js','content.js','icon16.png','icon48.png','icon128.png']) {if(!fs.existsSync(f)) throw Error('Missing '+f)}; if(!/^\d+\.\d+\.\d+$/.test(m.version)) throw Error('Invalid version'); console.log('Manifest version:',m.version)"
+          node -e "const fs=require('node:fs'); const m=JSON.parse(fs.readFileSync('manifest.json','utf8')); if(m.manifest_version!==3) throw Error('Manifest V3 is required'); for(const f of ['popup.html','popup.css','popup.js','background.js','content.js','core.js','bridge-client.js','icon16.png','icon48.png','icon128.png']) {if(!fs.existsSync(f)) throw Error('Missing '+f)}; if(!/^\d+(\.\d+){1,3}$/.test(m.version)) throw Error('Invalid version'); console.log('Manifest version:',m.version)"
