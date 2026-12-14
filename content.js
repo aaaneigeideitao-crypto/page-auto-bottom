@@ -803,6 +803,11 @@
         status('forwarded', '完整原文已保存并转入新聊天');
         return;
       }
+      const rl = detectRateLimitNotice();
+      if (rl.rateLimited) {
+        status('rate-limit-cooldown', rl.resetTime ? `限流冷却至 ${rl.resetTime}` : '限流冷却中，暂停自动重试与发送');
+        return;
+      }
       if (config.features.retry) {
         const button = findAction('retry');
         if (button) {
@@ -974,6 +979,140 @@
     const authRequired = hasLoginBtn && !hasModelOrProfile;
     return { authRequired, challengeDetected };
   }
+  function isProEffortText(text) {
+    return /(?:^|[\s·(（\d])Pro(?:$|[\s·)）])/i.test(C.normalizeText(text || ''));
+  }
+  function isTransparentBg(bg) {
+    if (!bg) return true;
+    const v = String(bg).replace(/\s+/g, '').toLowerCase();
+    return v === 'transparent' || v === 'rgba(0,0,0,0)' || v === 'rgba(0,0,0,0.0)';
+  }
+  function findModeButtons() {
+    const nodes = [...document.querySelectorAll('button, a, [role="tab"], [role="button"], [role="radio"]')]
+      .filter(n => usable(n) && !n.closest('[data-message-author-role], form, nav, aside, [role="menu"], [role="listbox"], [role="dialog"]'));
+    const pick = re => {
+      const hits = nodes.filter(n => {
+        const t = C.normalizeText(n.innerText || n.getAttribute('aria-label') || '');
+        if (!re.test(t)) return false;
+        const r = n.getBoundingClientRect();
+        return r.top >= 0 && r.top <= 140 && r.width > 0 && r.height > 0;
+      });
+      if (!hits.length) return null;
+      hits.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+      return hits[0];
+    };
+    const chatBtn = pick(/^(聊天|Chat)$/i);
+    const workBtn = pick(/^(工作|Work)$/i);
+    return { chatBtn, workBtn };
+  }
+  function modeBtnSnapshot(btn) {
+    if (!btn) return null;
+    const cs = getComputedStyle(btn);
+    const r = btn.getBoundingClientRect();
+    return {
+      tag: btn.tagName,
+      role: btn.getAttribute('role'),
+      text: C.normalizeText(btn.innerText || btn.getAttribute('aria-label') || ''),
+      ariaSelected: btn.getAttribute('aria-selected'),
+      ariaPressed: btn.getAttribute('aria-pressed'),
+      ariaCurrent: btn.getAttribute('aria-current'),
+      dataState: btn.getAttribute('data-state'),
+      dataActive: btn.getAttribute('data-active'),
+      href: btn.getAttribute('href'),
+      bg: cs.backgroundColor,
+      color: cs.color,
+      fontWeight: cs.fontWeight,
+      className: String(btn.className || '').slice(0, 140),
+      rect: `${Math.round(r.left)},${Math.round(r.top)}`,
+    };
+  }
+  function isModeBtnActive(btn) {
+    if (!btn) return null;
+    const ariaSel = btn.getAttribute('aria-selected');
+    const ariaPrs = btn.getAttribute('aria-pressed');
+    const ariaCur = btn.getAttribute('aria-current');
+    const dataSt = (btn.getAttribute('data-state') || '').toLowerCase();
+    const dataAct = (btn.getAttribute('data-active') || '').toLowerCase();
+    if (ariaSel === 'true' || ariaPrs === 'true' || ariaCur === 'page' || ariaCur === 'true' || ['active', 'on', 'checked', 'selected'].includes(dataSt) || dataAct === 'true') return true;
+    if (ariaSel === 'false' || ariaPrs === 'false' || ['inactive', 'off', 'unchecked'].includes(dataSt) || dataAct === 'false') return false;
+    return null;
+  }
+  function bridgePageModeState() {
+    const pathname = location.pathname || '/';
+    const { chatBtn, workBtn } = findModeButtons();
+    const chatSnap = modeBtnSnapshot(chatBtn);
+    const workSnap = modeBtnSnapshot(workBtn);
+    const hasModeToggle = Boolean(chatBtn && workBtn);
+    if (C.isConversationUrl(location.href)) {
+      return { mode: 'chat', reason: 'conversation_url', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
+    if (/^\/(?:work|codex|tasks|workspace)(?:\/|$)/i.test(pathname)) {
+      return { mode: 'work', reason: 'work_url', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
+    const chatActive = isModeBtnActive(chatBtn);
+    const workActive = isModeBtnActive(workBtn);
+    if (workActive === true && chatActive !== true) {
+      return { mode: 'work', reason: 'aria_or_data_active', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
+    if (chatActive === true && workActive !== true) {
+      return { mode: 'chat', reason: 'aria_or_data_active', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
+    if (chatSnap && workSnap) {
+      const chatHasBg = !isTransparentBg(chatSnap.bg);
+      const workHasBg = !isTransparentBg(workSnap.bg);
+      if (workHasBg && !chatHasBg) {
+        return { mode: 'work', reason: 'bg_highlight', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+      }
+      if (chatHasBg && !workHasBg) {
+        return { mode: 'chat', reason: 'bg_highlight', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+      }
+      if (workSnap.href && pathname.startsWith(workSnap.href) && workSnap.href !== '/') {
+        return { mode: 'work', reason: 'link_href_match', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+      }
+    }
+    const hasTempChatBtn = [...document.querySelectorAll('button, a, [role="button"]')].some(n =>
+      usable(n) && !n.closest('[data-message-author-role], form') && /^(临时聊天|Temporary chat)$/i.test(label(n))
+    );
+    if (hasTempChatBtn) {
+      return { mode: 'chat', reason: 'temporary_chat_btn', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
+    if (hasModeToggle && !hasTempChatBtn) {
+      return { mode: 'work', reason: 'no_temp_chat_with_toggle', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
+    if (pathname === '/' && composer()) {
+      return { mode: 'chat', reason: 'root_composer_fallback', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
+    return { mode: 'unknown', reason: 'indeterminate', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+  }
+  async function bridgeEnsureChatMode() {
+    const before = bridgePageModeState();
+    if (before.mode === 'chat') {
+      return { ok: true, switched: false, ...before };
+    }
+    const { chatBtn } = findModeButtons();
+    if (chatBtn) {
+      chatBtn.click();
+      for (let i = 0; i < 30; i++) {
+        await bridgeSleep(250);
+        const cur = bridgePageModeState();
+        if (cur.mode === 'chat' && (composer() || C.isConversationUrl(location.href))) {
+          return { ok: true, switched: true, beforeMode: before.mode, ...cur };
+        }
+      }
+    }
+    const after = bridgePageModeState();
+    if (after.mode === 'chat') {
+      return { ok: true, switched: before.mode !== 'chat', beforeMode: before.mode, ...after };
+    }
+    return {
+      ok: false,
+      code: 'WORK_MODE_ACTIVE',
+      switched: false,
+      beforeMode: before.mode,
+      ...after,
+      error: `Failed to switch page from ${before.mode} mode to chat mode (current=${after.mode}, reason=${after.reason})`,
+    };
+  }
   function bridgeReasoningState() {
     const control = reasoningControl();
     if (!control) return { available: false, effort: null, label: null };
@@ -983,6 +1122,91 @@
       label: label(control) || null,
       expanded: control.getAttribute('aria-expanded') === 'true',
     };
+  }
+  const RATE_LIMIT_RE = /我们正在快速检查|请稍后再试.{0,24}\d{1,2}[:：]\d{2}|(?:在|于)?\s*\d{1,2}[:：]\d{2}\s*(?:后|之后)重试|已达到.{0,20}(?:使用)?限额|usage limit|limit reached|too many requests|rate limit|we(?:'|’)re doing a quick check|try again after|resets? at|暂时无法加载|受到临时限制/i;
+  function formatLocalIso(d) {
+    const pad = n => String(n).padStart(2, '0');
+    const off = -d.getTimezoneOffset();
+    const sign = off >= 0 ? '+' : '-';
+    const abs = Math.abs(off);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  }
+  function parseRateLimitTime(text) {
+    if (!text) return { resetTime: null, resetAt: null, cooldownUntil: null };
+    const nowDate = new Date();
+    const rel = text.match(/(?:in\s+(\d{1,3})\s*min(?:ute)?s?|(\d{1,3})\s*分钟后)/i);
+    if (rel) {
+      const mins = Number(rel[1] || rel[2]);
+      if (Number.isFinite(mins) && mins > 0 && mins <= 1440) {
+        const resetDate = new Date(nowDate.getTime() + mins * 60000);
+        const coolDate = new Date(resetDate.getTime() + 60000);
+        const pad = n => String(n).padStart(2, '0');
+        return {
+          resetTime: `${pad(resetDate.getHours())}:${pad(resetDate.getMinutes())}`,
+          resetAt: formatLocalIso(resetDate),
+          cooldownUntil: formatLocalIso(coolDate),
+        };
+      }
+    }
+    const hm = text.match(/(?:(上午|下午|AM|PM)\s*)?(\d{1,2})[:：](\d{2})(?:\s*(AM|PM))?/i);
+    if (hm) {
+      let h = Number(hm[2]);
+      const m = Number(hm[3]);
+      const mer = (hm[1] || hm[4] || '').toUpperCase();
+      if (Number.isFinite(h) && Number.isFinite(m) && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        if ((mer === 'PM' || mer === '下午') && h < 12) h += 12;
+        if ((mer === 'AM' || mer === '上午') && h === 12) h = 0;
+        const resetDate = new Date(nowDate.getTime());
+        resetDate.setHours(h, m, 0, 0);
+        if (resetDate.getTime() < nowDate.getTime() - 5 * 60000) {
+          resetDate.setDate(resetDate.getDate() + 1);
+        }
+        const coolDate = new Date(resetDate.getTime() + 60000);
+        const pad = n => String(n).padStart(2, '0');
+        return {
+          resetTime: `${pad(h)}:${pad(m)}`,
+          resetAt: formatLocalIso(resetDate),
+          cooldownUntil: formatLocalIso(coolDate),
+        };
+      }
+    }
+    return { resetTime: null, resetAt: null, cooldownUntil: null };
+  }
+  function detectRateLimitNotice(timeoutNotice = null, alertText = null) {
+    const candidates = [];
+    if (timeoutNotice) candidates.push(timeoutNotice);
+    if (alertText) candidates.push(alertText);
+    const comp = composer();
+    const form = comp?.closest('form');
+    const roots = [];
+    if (form?.parentElement) roots.push(form.parentElement);
+    if (form?.parentElement?.parentElement) roots.push(form.parentElement.parentElement);
+    if (form) roots.push(form);
+    const seen = new Set();
+    for (const container of roots) {
+      const nodes = container.querySelectorAll('div, p, span, section, aside');
+      for (const n of nodes) {
+        if (seen.has(n) || !visible(n)) continue;
+        seen.add(n);
+        if (n.closest('nav, pre, code, blockquote, [data-message-author-role], [role="menu"], [role="listbox"], [role="dialog"], #prompt-textarea, [contenteditable="true"]')) continue;
+        if (n.querySelector('#prompt-textarea, [contenteditable="true"], textarea')) continue;
+        const txt = C.normalizeText(n.innerText || '');
+        if (txt.length >= 6 && txt.length <= 280 && RATE_LIMIT_RE.test(txt)) {
+          candidates.push(txt);
+        }
+      }
+    }
+    if (!comp) {
+      const rootEl = conversationRoot();
+      const topTxt = C.normalizeText((rootEl?.innerText || '').slice(0, 600));
+      if (topTxt) candidates.push(topTxt);
+    }
+    const matched = candidates.find(t => RATE_LIMIT_RE.test(t)) || null;
+    if (!matched) {
+      return { rateLimited: false, text: null, resetTime: null, resetAt: null, cooldownUntil: null };
+    }
+    const parsed = parseRateLimitTime(matched);
+    return { rateLimited: true, text: matched.slice(0, 260), ...parsed };
   }
   function bridgeReadMessages(last = 3) {
     const { authRequired, challengeDetected } = bridgeAuthAndChallenge();
@@ -1007,6 +1231,7 @@
     const contentDigest = C.hash(combined.map(m => m.role + ':' + (m.text || '').slice(-400)).join('|'));
     const modelBtn = bridgeModelButton();
     const reasoning = bridgeReasoningState();
+    const modeInfo = bridgePageModeState();
     const timeoutNode = roundEndNotice();
     const timeoutNotice = timeoutNode ? C.normalizeText(timeoutNode.innerText || timeoutNode.textContent || '') : null;
     const stoppedNoReply = Boolean(stoppedWithoutReply());
@@ -1024,8 +1249,9 @@
       const cardTxt = card ? C.normalizeText(card.innerText || '').slice(0, 260) : '';
       if (cardTxt) alertText = cardTxt;
     }
-    const checkText = [timeoutNotice, alertText, !composer() ? C.normalizeText((rootEl?.innerText || '').slice(0, 600)) : ''].filter(Boolean).join(' ');
-    const rateLimited = /已达到.{0,20}(?:使用)?限额|usage limit|limit reached|too many requests|rate limit|暂时无法加载|受到临时限制/i.test(checkText);
+    const rl = detectRateLimitNotice(timeoutNotice, alertText);
+    if (!alertText && rl.text) alertText = rl.text;
+    const rateLimited = rl.rateLimited;
     const loadErr = conversationLoadFailed();
     const curDraft = draft();
     const draftLength = curDraft.length;
@@ -1051,12 +1277,18 @@
       retryLabel,
       lengthLimit,
       rateLimited,
+      rateLimitText: rl.text,
+      rateLimitResetTime: rl.resetTime,
+      rateLimitResetAt: rl.resetAt,
+      cooldownUntil: rl.cooldownUntil,
       alertText,
       needsAttention,
       contentDigest,
       lastAssistantLength: lastAssistant?.text?.length || 0,
+      pageMode: modeInfo.mode,
+      modeControl: modeInfo,
       model: modelBtn ? label(modelBtn) : null,
-      reasoningEffort: reasoning.effort || reasoning.label,
+      reasoningEffort: isProEffortText(reasoning.label) ? 'pro' : (reasoning.effort || reasoning.label),
       reasoningControl: reasoning,
       userTurns: userNodes.length,
       assistantTurns: assistantNodes.length,
@@ -1073,11 +1305,13 @@
   }
   function bridgeEffortMatchers(raw) {
     const key = String(raw || '').trim().toLowerCase();
+    const PRO_RE = /(?:^|[\s·(（\d])Pro(?:$|[\s·)）])/i;
     if (['low', 'light', 'fast', 'min', 'none', 'instant', '低', '轻', '轻度', '快', '快速', '即时'].includes(key)) {
       return {
         canonical: 'low',
         attr: /^(low|light|fast|min|none|instant)$/i,
         text: /(?:^|[\s·(（])(低|轻|轻度|轻度思考|低强度|快速|即时|Light|Low|Fast|Instant)(?:$|[\s·)）])/i,
+        exclude: PRO_RE,
       };
     }
     if (['medium', 'med', 'standard', 'normal', 'mid', '中', '标准', '适中', '均衡'].includes(key)) {
@@ -1085,6 +1319,7 @@
         canonical: 'medium',
         attr: /^(medium|standard|normal|balanced|mid)$/i,
         text: /(?:^|[\s·(（])(中|标准|标准思考|中强度|适中|均衡|Standard|Medium|Normal|Balanced)(?:$|[\s·)）])/i,
+        exclude: PRO_RE,
       };
     }
     if (['high', 'extended', 'deep', '高', '扩展', '深度'].includes(key)) {
@@ -1092,14 +1327,14 @@
         canonical: 'high',
         attr: /^(high|extended|deep)$/i,
         text: /(?:^|[\s·(（])(高|扩展|扩展思考|高强度|深度|Extended|High)(?:$|[\s·)）])/i,
-        exclude: /(极高|Extra\s*High|X-?High|Heavy|Max)/i,
+        exclude: /(极高|Extra\s*High|X-?High|Heavy|Max|(?:^|[\s·(（\d])Pro(?:$|[\s·)）]))/i,
       };
     }
     if (['pro', '最高pro'].includes(key)) {
       return {
         canonical: 'pro',
         attr: /^pro$/i,
-        text: /(?:^|[\s·(（])(Pro)(?:$|[\s·)）])/i,
+        text: PRO_RE,
       };
     }
     if (['max', 'xhigh', 'extra_high', 'extra-high', 'heavy', '极高', '重度', '最高'].includes(key)) {
@@ -1107,6 +1342,7 @@
         canonical: 'max',
         attr: /^(max|xhigh|extra_high|heavy)$/i,
         text: /(?:^|[\s·(（])(极高|重度|最高|Extra\s*High|X-?High|Heavy|Max)(?:$|[\s·)）])/i,
+        exclude: PRO_RE,
       };
     }
     return {
@@ -1118,6 +1354,10 @@
   function bridgeMatchesEffort(matcher, effortAttr, text) {
     const t = C.normalizeText(text || '');
     if (matcher.exclude && matcher.exclude.test(t)) return false;
+    if (matcher.canonical !== 'pro' && isProEffortText(t)) return false;
+    if (matcher.canonical === 'pro') {
+      return isProEffortText(t) || Boolean(effortAttr && matcher.attr.test(effortAttr));
+    }
     if (effortAttr && matcher.attr.test(effortAttr)) return true;
     return matcher.text.test(t);
   }
@@ -1267,15 +1507,23 @@
           if (cur.val === prev) break;
           notches.push(cur);
         }
-        availableOptions = notches;
-        // Prefer exact match on statusText / effortAttr / ctrlText
-        let desired = notches.find(n => bridgeMatchesEffort(matcher, n.effortAttr, (n.statusText.split(/[，,]/)[0] || '') + ' ' + n.ctrlText));
+        const annotated = notches.map(n => ({
+          ...n,
+          isPro: isProEffortText((n.statusText.split(/[，,]/)[0] || '') + ' ' + (n.ctrlText || '')),
+        }));
+        availableOptions = annotated;
+        let desired = annotated.find(n => bridgeMatchesEffort(matcher, n.effortAttr, (n.statusText.split(/[，,]/)[0] || '') + ' ' + n.ctrlText));
         if (!desired) {
-          const count = notches.length;
-          if (matcher.canonical === 'low') desired = notches[0];
-          else if (matcher.canonical === 'max') desired = notches[count - 1];
-          else if (matcher.canonical === 'high') desired = count >= 4 ? notches[count - 2] : notches[count - 1];
-          else desired = notches[Math.floor((count - 1) / 2)];
+          const nonPro = annotated.filter(n => !n.isPro);
+          if (matcher.canonical === 'pro') {
+            desired = annotated.find(n => n.isPro) || null;
+          } else if (nonPro.length) {
+            const count = nonPro.length;
+            if (matcher.canonical === 'low') desired = nonPro[0];
+            else if (matcher.canonical === 'max') desired = nonPro[count - 1];
+            else if (matcher.canonical === 'high') desired = count >= 3 ? nonPro[count - 2] : nonPro[count - 1];
+            else desired = nonPro[Math.floor((count - 1) / 2)];
+          }
         }
         if (desired) {
           for (let guard = 0; guard < 12 && readNow().val !== desired.val; guard++) {
@@ -1287,18 +1535,21 @@
       }
       const finalStatus = bridgeCurrentMenuStatusText();
       bridgeCloseMenus();
-      await bridgeSleep(150);
+      await bridgeSleep(180);
       const after = bridgeReasoningState();
-      const matched = bridgeMatchesEffort(matcher, after.effort, finalStatus.split(/[，,]/)[0] + ' ' + (after.label || ''));
+      const afterIsPro = isProEffortText(after.label);
+      const labelOk = matcher.canonical === 'pro' ? (afterIsPro || isProEffortText(finalStatus)) : !afterIsPro;
+      const matched = labelOk && bridgeMatchesEffort(matcher, after.effort, (finalStatus.split(/[，,]/)[0] || '') + ' ' + (after.label || ''));
       return {
-        ok: true,
-        matched,
+        ok: Boolean(matched),
+        matched: Boolean(matched),
         requested: targetRaw,
         canonical: matcher.canonical,
-        reasoningEffort: after.effort || after.label,
+        reasoningEffort: afterIsPro ? 'pro' : (after.effort || after.label),
         statusText: finalStatus,
         reasoningControl: after,
         availableOptions,
+        ...(matched ? {} : { error: `Effort mismatch after switch: requested=${matcher.canonical}, actualLabel=${after.label || 'null'}, actualEffort=${after.effort || 'null'}` }),
       };
     } else {
       const candidates = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"], button')].filter(usable);
@@ -1317,15 +1568,18 @@
       await bridgeSleep(150);
     }
     const after = bridgeReasoningState();
-    const matched = bridgeMatchesEffort(matcher, after.effort, after.label);
+    const afterIsPro = isProEffortText(after.label);
+    const labelOk = matcher.canonical === 'pro' ? afterIsPro : !afterIsPro;
+    const matched = labelOk && bridgeMatchesEffort(matcher, after.effort, after.label);
     return {
-      ok: matched || availableOptions.length > 0,
-      matched,
+      ok: Boolean(matched),
+      matched: Boolean(matched),
       requested: targetRaw,
       canonical: matcher.canonical,
-      reasoningEffort: after.effort || after.label,
+      reasoningEffort: afterIsPro ? 'pro' : (after.effort || after.label),
       reasoningControl: after,
       availableOptions,
+      ...(matched ? {} : { error: `Effort mismatch after switch: requested=${matcher.canonical}, actualLabel=${after.label || 'null'}` }),
     };
   }
   async function bridgeSetModel(modelQuery) {
@@ -1462,6 +1716,8 @@
   }
   async function handleBridgeCommand(cmd, params = {}) {
     if (cmd === 'inspect') return await bridgeInspect(params);
+    if (cmd === 'get_mode') return bridgePageModeState();
+    if (cmd === 'ensure_chat_mode') return await bridgeEnsureChatMode();
     if (cmd === 'read') return bridgeReadMessages(params.last ?? 3);
     if (cmd === 'set_effort') return await bridgeSetEffort(params.effort);
     if (cmd === 'set_model') return await bridgeSetModel(params.model);

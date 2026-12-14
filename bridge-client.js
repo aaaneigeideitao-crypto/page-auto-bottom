@@ -164,10 +164,15 @@
             retryLabel: dom.retryLabel,
             lengthLimit: dom.lengthLimit,
             rateLimited: dom.rateLimited,
+            rateLimitText: dom.rateLimitText ?? null,
+            rateLimitResetTime: dom.rateLimitResetTime ?? null,
+            rateLimitResetAt: dom.rateLimitResetAt ?? null,
+            cooldownUntil: dom.cooldownUntil ?? null,
             alertText: dom.alertText,
             needsAttention: dom.needsAttention,
             contentDigest: dom.contentDigest,
             lastAssistantLength: dom.lastAssistantLength,
+            pageMode: dom.pageMode ?? null,
             model: dom.model,
             reasoningEffort: dom.reasoningEffort,
             userTurns: dom.userTurns,
@@ -210,10 +215,16 @@
       }
       if (!tab) throw new Error('Failed to create tab');
       let state = null;
+      let modeResult = null;
       if (params.wait && C.isChatUrl(targetUrl)) {
         state = await waitForTabReady(tab.id, params.timeoutMs || 45_000);
+        if (params.ensureChatMode !== false) {
+          try {
+            modeResult = await sendToTab(tab.id, 'ensure_chat_mode', {});
+          } catch {}
+        }
       }
-      return { windowId, tabId: tab.id, url: tab.url || targetUrl, state };
+      return { windowId, tabId: tab.id, url: tab.url || targetUrl, state, modeResult };
     }
 
     if (action === 'inspect_tab') {
@@ -233,19 +244,51 @@
       return await sendToTab(params.tabId, 'set_model', { model: params.model });
     }
 
+    if (action === 'ensure_chat_mode') {
+      return await sendToTab(params.tabId, 'ensure_chat_mode', {});
+    }
+
     if (action === 'send_message') {
       const tabId = params.tabId;
+      let modeResult = null;
       let modelResult = null;
       let effortResult = null;
+      if (params.ensureChatMode !== false) {
+        modeResult = await sendToTab(tabId, 'ensure_chat_mode', {});
+        if (!modeResult?.ok) {
+          return {
+            ok: false,
+            code: modeResult?.code || 'WORK_MODE_ACTIVE',
+            tabId,
+            modeResult,
+            error: modeResult?.error || 'ChatGPT tab is not in Chat mode; send aborted',
+          };
+        }
+      }
       if (params.model) {
         modelResult = await sendToTab(tabId, 'set_model', { model: params.model });
       }
       if (params.effort) {
         effortResult = await sendToTab(tabId, 'set_effort', { effort: params.effort });
+        if (!effortResult?.ok || effortResult?.matched === false) {
+          await sleep(350);
+          effortResult = await sendToTab(tabId, 'set_effort', { effort: params.effort });
+        }
+        if (!effortResult?.ok || effortResult?.matched === false) {
+          return {
+            ok: false,
+            code: 'EFFORT_MISMATCH',
+            tabId,
+            modeResult,
+            modelResult,
+            effortResult,
+            error: effortResult?.error || `Requested effort "${params.effort}" did not match actual control "${effortResult?.reasoningControl?.label || effortResult?.reasoningEffort || 'unknown'}"; send aborted to prevent wrong tier`,
+          };
+        }
       }
       const pre = await sendToTab(tabId, 'read', { last: 1 });
       if (pre?.authRequired || pre?.challengeDetected) {
-        return { ok: false, tabId, authRequired: pre.authRequired, challengeDetected: pre.challengeDetected, error: pre.authRequired ? 'AUTH_REQUIRED' : 'CHALLENGE_DETECTED' };
+        return { ok: false, tabId, modeResult, authRequired: pre.authRequired, challengeDetected: pre.challengeDetected, error: pre.authRequired ? 'AUTH_REQUIRED' : 'CHALLENGE_DETECTED' };
       }
       const prevAssistantTurns = pre?.assistantTurns || 0;
       const prevReply = (pre?.messages || []).filter(m => m.role === 'assistant').at(-1)?.text || '';
@@ -255,17 +298,17 @@
         appendRule: Boolean(params.appendRule),
       });
       if (!sent?.ok) {
-        return { ...sent, tabId, modelResult, effortResult };
+        return { ...sent, tabId, modeResult, modelResult, effortResult };
       }
       if (!params.wait) {
-        return { ...sent, tabId, modelResult, effortResult };
+        return { ...sent, tabId, modeResult, modelResult, effortResult };
       }
       const reply = await waitForReply(tabId, {
         minAssistantTurns: prevAssistantTurns + 1,
         previousReply: prevReply,
         timeoutMs: params.timeoutMs || 180_000,
       });
-      return { ...reply, sent, modelResult, effortResult };
+      return { ...reply, sent, modeResult, modelResult, effortResult };
     }
 
     if (action === 'read_messages') {
