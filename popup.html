@@ -8,7 +8,7 @@
 </head>
 <body>
   <main class="panel">
-    <header><h1>AI 辅助</h1><span id="version">2.0.25.13</span></header>
+    <header><h1>AI 辅助</h1><span id="version">2.0.24.8</span></header>
     <section class="controls" aria-label="启停控制">
       <div class="row all-windows">
         <span>所有 Chrome GPT 窗口</span>
@@ -36,10 +36,18 @@
         <span id="window-state" class="muted">读取中…</span>
       </div>
     </section>
-    <div class="row heartbeat-row">
-      <label for="heartbeat">全局心跳间隔</label>
-      <div class="heartbeat-input"><input id="heartbeat" type="number" min="0" max="86400" step="1" value="30" inputmode="numeric" disabled><span>秒</span></div>
-      <span class="muted">0 = 持续监测</span>
+    <div class="heartbeat-group">
+      <div class="row heartbeat-row">
+        <label for="window-heartbeat">当前窗口心跳</label>
+        <div class="heartbeat-input"><input id="window-heartbeat" type="number" min="0" max="86400" step="1" inputmode="numeric" placeholder="30" disabled><span>秒</span></div>
+        <span id="window-heartbeat-hint" class="muted">跟随全局</span>
+        <button id="window-heartbeat-reset" class="mini-btn" type="button" title="清除当前窗口独立心跳，恢复跟随全局设置" hidden disabled>恢复全局</button>
+      </div>
+      <div class="row heartbeat-row">
+        <label for="heartbeat">全局心跳间隔</label>
+        <div class="heartbeat-input"><input id="heartbeat" type="number" min="0" max="86400" step="1" value="30" inputmode="numeric" disabled><span>秒</span></div>
+        <span class="muted">0 = 持续监测</span>
+      </div>
     </div>
     <fieldset id="features" disabled>
       <legend>当前窗口自动功能</legend>

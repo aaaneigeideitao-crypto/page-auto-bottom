@@ -10,6 +10,9 @@ const ui = {
   refreshErrors: document.getElementById("refresh-errors"),
   current: document.getElementById("current-enabled"),
   windowState: document.getElementById("window-state"),
+  windowHeartbeat: document.getElementById("window-heartbeat"),
+  windowHeartbeatHint: document.getElementById("window-heartbeat-hint"),
+  windowHeartbeatReset: document.getElementById("window-heartbeat-reset"),
   heartbeat: document.getElementById("heartbeat"),
   features: document.getElementById("features"),
   prompt: document.getElementById("goal-prompt"),
@@ -68,6 +71,12 @@ function render(next = state) {
   if (!busy) ui.current.checked = state?.enabled === true;
   const independent = settings && Object.prototype.hasOwnProperty.call(settings.windows || {}, String(state.windowId));
   ui.windowState.textContent = !supported ? "仅 chatgpt.com 有效" : !ready ? "读取中…" : `${state.enabled ? "已开启" : "已停止"} · ${independent ? "独立设置" : "跟随全部"}`;
+  const hasWindowHeartbeat = Number.isInteger(settings?.windowHeartbeatSeconds);
+  const globalHeartbeat = settings?.globalHeartbeatSeconds ?? settings?.heartbeatSeconds ?? 30;
+  ui.windowHeartbeat.disabled = !windowReady || busy;
+  ui.windowHeartbeatReset.hidden = !hasWindowHeartbeat;
+  ui.windowHeartbeatReset.disabled = !windowReady || busy;
+  ui.windowHeartbeatHint.hidden = hasWindowHeartbeat;
   ui.heartbeat.disabled = !ready || busy;
   ui.features.disabled = !windowReady || busy;
   ui.prompt.disabled = !windowReady;
@@ -75,7 +84,9 @@ function render(next = state) {
   globalInput.disabled = globalSave.disabled = !ready;
   if (ready && !globalDirty) globalInput.value = settings.globalPrompt ?? "";
   if (ready) {
-    if (!busy && document.activeElement !== ui.heartbeat) ui.heartbeat.value = String(settings.heartbeatSeconds ?? 30);
+    if (!busy && document.activeElement !== ui.heartbeat) ui.heartbeat.value = String(globalHeartbeat);
+    if (!busy && document.activeElement !== ui.windowHeartbeat) ui.windowHeartbeat.value = hasWindowHeartbeat ? String(settings.windowHeartbeatSeconds) : "";
+    ui.windowHeartbeat.placeholder = String(globalHeartbeat);
     for (const field of document.querySelectorAll("[data-feature]")) {
       if (!busy) field.checked = settings.features?.[field.dataset.feature] !== false;
     }
@@ -83,7 +94,7 @@ function render(next = state) {
     ui.prompt.placeholder = "留空使用全局提示词：" + (settings.globalPrompt || "");
   }
   const currentPageMessage = state?.status?.code === "load-error" ? state.status.message : state?.loading ? "正在读取当前页面…" : "";
-  const message = bulkSummary || currentPageMessage || (!ready ? "正在读取状态…" : settings.executionPaused ? "全部对话已暂停，等待一键继续" : !supported ? "当前页不支持，仅在 ChatGPT 对话中运行" : !state.enabled ? (state.status?.code === "completed" ? "已完成，当前窗口已停止" : state.status?.message?.includes("已收到回复") ? "当前窗口已停止 · 已收到回复" : "当前窗口已停止") : state.status?.message || (settings.heartbeatSeconds === 0 ? "持续监测中" : `等待检查 · 每 ${settings.heartbeatSeconds ?? 30} 秒`));
+  const message = bulkSummary || currentPageMessage || (!ready ? "正在读取状态…" : settings.executionPaused ? "全部对话已暂停，等待一键继续" : !supported ? "当前页不支持，仅在 ChatGPT 对话中运行" : !state.enabled ? (state.status?.code === "completed" ? "已完成，当前窗口已停止" : state.status?.message?.includes("已收到回复") ? "当前窗口已停止 · 已收到回复" : "当前窗口已停止") : state.status?.message || (settings.heartbeatSeconds === 0 ? "持续监测中" : `等待检查 · 每 ${settings.heartbeatSeconds ?? 30} 秒${hasWindowHeartbeat ? "（独立）" : ""}`));
   ui.status.textContent = message;
   ui.status.title = message;
 }
@@ -173,6 +184,28 @@ ui.refreshAll.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mod
 ui.refreshErrors.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mode: "errors" }));
 ui.current.addEventListener("change", () => act({ type: "AIH_WINDOW", windowId: state?.windowId, enabled: ui.current.checked }));
 ui.now.addEventListener("click", () => act({ type: "AIH_NOW" }));
+function commitWindowHeartbeat() {
+  const raw = ui.windowHeartbeat.value.trim();
+  if (raw === "") {
+    if (Number.isInteger(state?.settings?.windowHeartbeatSeconds)) {
+      void act({ type: "AIH_PATCH", patch: { heartbeatSeconds: null } });
+    } else {
+      setError();
+    }
+    return;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 86400) {
+    setError("当前窗口心跳请输入 0–86400 的整数秒，留空则跟随全局");
+    return;
+  }
+  void act({ type: "AIH_PATCH", patch: { heartbeatSeconds: value } });
+}
+ui.windowHeartbeat.addEventListener("change", commitWindowHeartbeat);
+ui.windowHeartbeat.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); ui.windowHeartbeat.blur(); }
+});
+ui.windowHeartbeatReset.addEventListener("click", () => act({ type: "AIH_PATCH", patch: { heartbeatSeconds: null } }));
 ui.heartbeat.addEventListener("change", () => {
   const value = Number(ui.heartbeat.value);
   if (ui.heartbeat.value === "" || !Number.isInteger(value) || value < 0 || value > 86400) {
@@ -180,6 +213,9 @@ ui.heartbeat.addEventListener("change", () => {
     return;
   }
   void act({ type: "AIH_GLOBAL_HEARTBEAT", heartbeatSeconds: value });
+});
+ui.heartbeat.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); ui.heartbeat.blur(); }
 });
 for (const field of document.querySelectorAll("[data-feature]")) {
   field.addEventListener("change", () => act({ type: "AIH_PATCH", patch: { features: { [field.dataset.feature]: field.checked } } }));

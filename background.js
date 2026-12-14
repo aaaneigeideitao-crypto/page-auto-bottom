@@ -56,8 +56,10 @@ async function windowSettings(windowId) {
   const key = WINDOW_PREF + windowId;
   const prefs = (await chrome.storage.local.get(key))[key] || {};
   const windowPrompt = typeof prefs.prompt === 'string' ? prefs.prompt.trim() : '';
-  const config = C.normalizeSettings({ ...base, ...prefs, heartbeatSeconds: base.heartbeatSeconds, prompt: windowPrompt || base.prompt, features: { ...base.features, ...prefs.features } });
-  return { ...config, windowPrompt, globalPrompt: base.prompt };
+  const hasWindowHeartbeat = Number.isInteger(prefs.heartbeatSeconds) && prefs.heartbeatSeconds >= 0 && prefs.heartbeatSeconds <= 86400;
+  const windowHeartbeatSeconds = hasWindowHeartbeat ? prefs.heartbeatSeconds : null;
+  const config = C.normalizeSettings({ ...base, ...prefs, heartbeatSeconds: hasWindowHeartbeat ? windowHeartbeatSeconds : base.heartbeatSeconds, prompt: windowPrompt || base.prompt, features: { ...base.features, ...prefs.features } });
+  return { ...config, windowPrompt, globalPrompt: base.prompt, windowHeartbeatSeconds, globalHeartbeatSeconds: base.heartbeatSeconds };
 }
 chrome.windows.onRemoved.addListener(windowId => { void chrome.storage.local.remove(WINDOW_PREF + windowId); });
 async function currentTab(sender, explicit) {
@@ -476,6 +478,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         config.heartbeatSeconds = seconds;
         await chrome.storage.local.set({[C.SETTINGS_KEY]:config});
       });
+      void notify(true);
       return state(sender, message.tabId, message.token);
     }
     if (message.type === 'AIH_GLOBAL_PROMPT') {
@@ -509,6 +512,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
           if (typeof patch.prompt === 'string') {
             if (patch.prompt.trim()) prefs.prompt = patch.prompt.trim();
             else delete prefs.prompt;
+          }
+          if ('heartbeatSeconds' in patch) {
+            if (patch.heartbeatSeconds === null || patch.heartbeatSeconds === '') {
+              delete prefs.heartbeatSeconds;
+            } else if (Number.isInteger(patch.heartbeatSeconds) && patch.heartbeatSeconds >= 0 && patch.heartbeatSeconds <= 86400) {
+              prefs.heartbeatSeconds = patch.heartbeatSeconds;
+            } else {
+              throw new Error('心跳请输入 0–86400 的整数秒');
+            }
           }
           if (patch.features) {
             prefs.features = { ...prefs.features };
