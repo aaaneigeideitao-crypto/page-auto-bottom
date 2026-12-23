@@ -1,6 +1,6 @@
 (function (root) {
   'use strict';
-  const VERSION = '2.0.73';
+  const VERSION = '2.0.74';
   const SETTINGS_KEY = 'ai-helper:v2:settings';
   const FIXED_COMPLETION_RULE = '任务未完成时，每轮回复末尾列出当前任务关联的 Issue（仓库和编号，没有则写无）、本轮实际进度和下一步。当前窗口 Goal 完成后，只回复“已完成”三个字，不要添加任何其他文字。';
   const DEFAULT_PROMPT = '继续本 Goal：核对最新 Issue、PR、Owner、SHA 和环境，复用成果，直接修复、联调、按授权集成发布。不抢资源、不乱加测试；遇阻留证并推进其他部分。真实业务及独立 QA 通过才 Close，不停在汇报。如果完成你这边直接合并发布并且等待发布后验证，多用子 agent 并行跑';

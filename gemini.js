@@ -410,7 +410,9 @@
     }
   }
   function bridgeAutoDraftBlocked() {
-    return Boolean(document.querySelector('uploader-file-preview, .file-preview-container:not(:empty)')) || bridgeUiBlockState().uiBlocked;
+    const hasDraftAttachment = Array.from(document.querySelectorAll('uploader-file-preview, .file-preview-container:not(:empty)'))
+      .some(node => visible(node) && !node.closest(TURN_SELECTOR));
+    return hasDraftAttachment || bridgeUiBlockState().uiBlocked;
   }
   function agentTimerStopKey(key) { return 'aih:agent-timer-stopped:' + key; }
   function agentTimerLastClickKey(key) { return 'aih:agent-timer-last-click:' + key; }
