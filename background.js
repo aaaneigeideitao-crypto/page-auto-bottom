@@ -7,6 +7,7 @@ const TOKEN_REF = 'ai-helper:v2:token-job:';
 const LEGACY_SOURCE = 'ai-helper:v2:legacy-source:';
 const LEGACY_INDEXED = 'ai-helper:v2:legacy-source-indexed';
 const STATUS = 'ai-helper:v2:status:';
+const WINDOW_PREF = 'ai-helper:window-preferences:';
 let serial = Promise.resolve();
 const handoffSources = new Set();
 const handoffTabs = new Set();
@@ -46,11 +47,19 @@ const ready = (async () => {
     settings.windows = Object.fromEntries(Object.entries(settings.windows).filter(([id]) => windows.has(id)));
     settings.allEnabled = false;
   }
-  await chrome.storage.local.set({ [C.SETTINGS_KEY]: settings });
+  const preferenceKeys = (await chrome.storage.local.getKeys()).filter(key => key.startsWith(WINDOW_PREF));
+  const preferences = await chrome.storage.local.get(preferenceKeys);
+  const cleaned = {};
+  for (const [key, prefs] of Object.entries(preferences)) {
+    if (!Object.prototype.hasOwnProperty.call(prefs.features || {}, 'geminiAllow')) continue;
+    const features = { ...prefs.features };
+    delete features.geminiAllow;
+    cleaned[key] = { ...prefs, features };
+  }
+  await chrome.storage.local.set({ [C.SETTINGS_KEY]: settings, ...cleaned });
   await chrome.alarms.create('ai-helper-v2-heartbeat', { periodInMinutes: 0.5 });
 })();
 async function settings() { await ready; return C.normalizeSettings((await chrome.storage.local.get(C.SETTINGS_KEY))[C.SETTINGS_KEY]); }
-const WINDOW_PREF = 'ai-helper:window-preferences:';
 async function windowSettings(windowId) {
   const base = await settings();
   const key = WINDOW_PREF + windowId;
@@ -58,7 +67,7 @@ async function windowSettings(windowId) {
   const windowPrompt = typeof prefs.prompt === 'string' ? prefs.prompt.trim() : '';
   const hasWindowHeartbeat = Number.isInteger(prefs.heartbeatSeconds) && prefs.heartbeatSeconds >= 0 && prefs.heartbeatSeconds <= 86400;
   const windowHeartbeatSeconds = hasWindowHeartbeat ? prefs.heartbeatSeconds : null;
-  const config = C.normalizeSettings({ ...base, ...prefs, heartbeatSeconds: hasWindowHeartbeat ? windowHeartbeatSeconds : base.heartbeatSeconds, prompt: windowPrompt || base.prompt, features: { ...base.features, ...prefs.features } });
+  const config = C.normalizeSettings({ ...base, ...prefs, geminiEnabled: base.geminiEnabled, heartbeatSeconds: hasWindowHeartbeat ? windowHeartbeatSeconds : base.heartbeatSeconds, prompt: windowPrompt || base.prompt, features: { ...base.features, ...prefs.features } });
   return { ...config, windowPrompt, globalPrompt: base.prompt, windowHeartbeatSeconds, globalHeartbeatSeconds: base.heartbeatSeconds };
 }
 chrome.windows.onRemoved.addListener(windowId => { void chrome.storage.local.remove(WINDOW_PREF + windowId); });
@@ -198,15 +207,44 @@ async function state(sender, explicit, token) {
   }
   const loading = tab?.status === 'loading' || !!(tab?.pendingUrl && tab.pendingUrl !== tab.url);
   if (loading && status?.code !== 'load-error') status = null;
-  return { ok: true, settings: config, enabled: !!pageKey && C.getEffectiveEnabled(config, tab.windowId), windowId: tab?.windowId ?? null, tabId: tab?.id ?? null, supported: !!pageKey, pageKey, loading, job, status, version: C.VERSION };
+  return { ok: true, settings: config, enabled: !!pageKey && C.getPageEnabled(config, tab.windowId, tab.url), windowId: tab?.windowId ?? null, tabId: tab?.id ?? null, supported: !!pageKey, pageKey, loading, job, status, version: C.VERSION };
 }
-async function notify(force = false, windowId) {
-  const tabs = await chrome.tabs.query(Number.isInteger(windowId) ? { windowId } : {});
+function contentFiles(url) {
+  if (C.isGeminiUrl(url)) return ['core.js', 'gemini.js'];
+  if (C.isChatUrl(url)) return ['core.js', 'content.js'];
+  throw new Error('仅支持 ChatGPT 和 Gemini 网页');
+}
+async function notify(force = false, windowId, geminiOnly = false) {
+  const query = Number.isInteger(windowId) ? { windowId } : {};
+  if (geminiOnly) query.url = 'https://gemini.google.com/*';
+  const tabs = await chrome.tabs.query(query);
   const config = force ? null : await settings();
-  await Promise.allSettled(tabs.filter(t => C.isChatUrl(t.url) && (force || C.getEffectiveEnabled(config, t.windowId))).map(async tab => {
-    try { await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['core.js', 'content.js'] }); } catch { return; }
+  await Promise.allSettled(tabs.filter(t => C.isSupportedUrl(t.url) && (force || C.getPageEnabled(config, t.windowId, t.url))).map(async tab => {
+    try { await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: contentFiles(tab.url) }); } catch { return; }
     try { await chrome.tabs.sendMessage(tab.id, { type: force ? 'AIH_CONFIG' : 'AIH_TICK' }); } catch {}
   }));
+}
+async function setGeminiEnabled(enabled) {
+  await mutate(async () => {
+    const config = await settings();
+    config.geminiEnabled = enabled;
+    await chrome.storage.local.set({ [C.SETTINGS_KEY]: config });
+  });
+  await notify(true, undefined, true);
+}
+async function setGeminiAgentTimer({ enabled, seconds, text }) {
+  if (typeof enabled !== 'boolean' || !Number.isInteger(seconds) || seconds < 1 || seconds > 86400 ||
+      typeof text !== 'string' || text.length > 8000 || (enabled && !text.trim())) {
+    throw new Error('Gemini Agent 定时发送设置无效');
+  }
+  await mutate(async () => {
+    const config = await settings();
+    config.geminiAgentTimerEnabled = enabled;
+    config.geminiAgentTimerSeconds = seconds;
+    config.geminiAgentTimerText = text;
+    await chrome.storage.local.set({ [C.SETTINGS_KEY]: C.normalizeSettings(config) });
+  });
+  await notify(true, undefined, true);
 }
 function inspectChatErrorPage(loadErrorSource) {
   const normalize = text => String(text || '').replace(/\s+/g, ' ').trim();
@@ -342,7 +380,7 @@ async function committedSameTabHandoff(tabId, epoch) {
 async function currentConversationWindows() {
   const ids = new Set();
   for (const tab of await chrome.tabs.query({})) {
-    if (C.isConversationUrl(tab.url)) { ids.add(tab.windowId); continue; }
+    if (C.isHelperConversationUrl(tab.url)) { ids.add(tab.windowId); continue; }
     if (!C.isChatUrl(tab.url)) continue;
     const marker = new URL(tab.url).hash.match(/^#ai-helper-handoff=([^&]+)$/);
     if (!marker) continue;
@@ -441,14 +479,24 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       return state(sender);
     }
     if (message.type === 'AIH_STATE') return state(sender, message.tabId, message.token);
+    if (message.type === 'AIH_AGENT_TIMER') {
+      if (sender.tab || sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请从插件面板设置 Agent 定时发送');
+      await setGeminiAgentTimer(message);
+      return state(sender, message.tabId, message.token);
+    }
+    if (message.type === 'AIH_GEMINI') {
+      if (sender.tab || sender.url !== chrome.runtime.getURL('popup.html') || typeof message.enabled !== 'boolean') throw new Error('请从插件的 Gemini 全局开关操作');
+      await setGeminiEnabled(message.enabled);
+      return state(sender, message.tabId, message.token);
+    }
     const tab = await currentTab(sender, message.tabId);
     if (message.type === 'AIH_COMPLETED') {
-      if (!sender.tab || !tab || !C.isConversationUrl(tab.url) || message.assistantText !== '已完成' || !C.isConversationUrl(message.sourceUrl) || new URL(message.sourceUrl).pathname !== new URL(tab.url).pathname) return { ok: false, error: '完成状态不匹配' };
+      if (!sender.tab || !tab || !C.isHelperConversationUrl(tab.url) || message.assistantText !== '已完成' || !C.isHelperConversationUrl(message.sourceUrl) || C.pageKey(message.sourceUrl) !== C.pageKey(tab.url)) return { ok: false, error: '完成状态不匹配' };
       let changed = false;
       let windowId = tab.windowId;
       await mutate(async () => {
         const current = await chrome.tabs.get(tab.id);
-        if (!current || !C.isConversationUrl(current.url) || new URL(current.url).pathname !== new URL(message.sourceUrl).pathname || (current.pendingUrl && current.pendingUrl !== current.url)) throw new Error('对话已切换，忽略旧完成状态');
+        if (!current || !C.isHelperConversationUrl(current.url) || C.pageKey(current.url) !== C.pageKey(message.sourceUrl) || (current.pendingUrl && current.pendingUrl !== current.url)) throw new Error('对话已切换，忽略旧完成状态');
         windowId = current.windowId;
         const config = await settings();
         if (!C.getEffectiveEnabled(config, windowId)) return;
@@ -491,6 +539,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       return state(sender, message.tabId, message.token);
     }
     if (['AIH_PATCH', 'AIH_ALL', 'AIH_WINDOW'].includes(message.type)) {
+      if (message.type !== 'AIH_ALL' && !C.isChatUrl(tab?.url)) throw new Error('当前窗口设置仅用于 ChatGPT');
       await mutate(async () => {
         const config = await settings();
         if (message.type === 'AIH_ALL') {
@@ -534,7 +583,60 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       void notify(true, message.type === 'AIH_ALL' ? undefined : message.windowId);
       return state(sender, message.tabId, message.token);
     }
-    if (!tab || !C.isChatUrl(tab.url)) return { ok: false, error: '仅支持 chatgpt.com 对话' };
+    if (!tab || !C.isSupportedUrl(tab.url)) return { ok: false, error: '仅支持 ChatGPT 和 Gemini 网页' };
+    if (message.type === 'AIH_GEMINI_AGENT_TIMER') {
+      const guard = message.agentTimerGuard;
+      if (!sender.tab || sender.frameId !== 0 || !guard || typeof guard !== 'object' || Array.isArray(guard) ||
+          !['pageKey', 'signature', 'token'].every(key => typeof guard[key] === 'string' && guard[key].trim()) ||
+          !Number.isSafeInteger(guard.epoch) || guard.epoch < 0 || typeof message.text !== 'string' || !message.text.trim()) {
+        return { ok: false, code: 'AGENT_TIMER_REQUEST_INVALID', error: 'Agent 定时发送请求无效' };
+      }
+      const current = await chrome.tabs.get(sender.tab.id).catch(() => null);
+      if (!current || !C.isGeminiAgentUrl(current.url) || C.pageKey(current.url) !== guard.pageKey ||
+          (current.pendingUrl && current.pendingUrl !== current.url)) {
+        return { ok: false, code: 'PAGE_CHANGED', error: 'Agent 页面已切换，已取消定时发送' };
+      }
+      const config = await settings();
+      const signature = config.geminiAgentTimerSeconds + ':' + C.hash(config.geminiAgentTimerText);
+      if (!config.geminiAgentTimerEnabled || config.geminiAgentTimerText !== message.text || signature !== guard.signature) {
+        return { ok: false, code: 'AGENT_TIMER_CHANGED', error: 'Agent 定时设置已变更，已取消旧请求' };
+      }
+      if (typeof globalThis.AIHelperBridge?.executeAction !== 'function') {
+        return { ok: false, code: 'BRIDGE_UNAVAILABLE', error: 'Agent 发送入口暂不可用' };
+      }
+      return globalThis.AIHelperBridge.executeAction('send_message', {
+        tabId: current.id, provider: 'gemini', text: message.text, wait: false,
+        agentTimerGuard: { pageKey: guard.pageKey, signature: guard.signature, epoch: guard.epoch, token: guard.token },
+      });
+    }
+    if (message.type === 'AIH_GEMINI_CONTINUE') {
+      if (!sender.tab || sender.frameId !== 0) return { ok: false, code: 'CONTINUATION_REQUEST_INVALID', error: '自动继续请求来源无效' };
+      const guard = message.continuationGuard;
+      if (!guard || typeof guard !== 'object' || Array.isArray(guard) ||
+          !['pageKey', 'sourceAssistantId', 'token'].every(key => typeof guard[key] === 'string' && guard[key].trim()) ||
+          !(guard.toolTask === null || (typeof guard.toolTask === 'string' && guard.toolTask.trim()))) {
+        return { ok: false, code: 'CONTINUATION_REQUEST_INVALID', error: '自动继续请求缺少对话依据' };
+      }
+      const current = await chrome.tabs.get(sender.tab.id).catch(() => null);
+      if (!current || !C.isGeminiUrl(current.url) || C.pageKey(current.url) !== guard.pageKey ||
+          (current.pendingUrl && current.pendingUrl !== current.url)) {
+        return { ok: false, code: 'PAGE_CHANGED', error: '对话已切换，已取消自动继续' };
+      }
+      const config = await settings();
+      if (!config.geminiEnabled) {
+        return { ok: false, code: 'GEMINI_DISABLED', error: '自动继续已暂停' };
+      }
+      if (typeof globalThis.AIHelperBridge?.executeAction !== 'function') {
+        return { ok: false, code: 'BRIDGE_UNAVAILABLE', error: '自动继续发送入口暂不可用' };
+      }
+      return globalThis.AIHelperBridge.executeAction('send_message', {
+        tabId: current.id,
+        provider: 'gemini',
+        text: '继续',
+        wait: false,
+        continuationGuard: { pageKey: guard.pageKey, sourceAssistantId: guard.sourceAssistantId, token: guard.token, toolTask: guard.toolTask },
+      });
+    }
     if (message.type === 'AIH_STATUS') {
       if (!sender.tab) return { ok: false };
       const current = await chrome.tabs.get(tab.id).catch(() => null);
@@ -543,6 +645,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       await chrome.storage.local.set({ [STATUS + tab.id]: { pageKey, code: String(message.code), message: String(message.message || ''), at: Date.now() } });
       return { ok: true };
     }
+    if (message.type === 'AIH_NOW') {
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'AIH_CHECK_NOW' }); } catch {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: contentFiles(tab.url) });
+        await chrome.tabs.sendMessage(tab.id, { type: 'AIH_CHECK_NOW' });
+      }
+      return state(sender, message.tabId, message.token);
+    }
+    if (!C.isChatUrl(tab.url)) return { ok: false, error: '此操作仅支持 ChatGPT 对话' };
     if (message.type === 'AIH_HANDOFF') {
       const sourceId = C.conversationId(tab.url);
       if (!sender.tab || !sourceId || C.conversationId(message.sourceUrl) !== sourceId) throw new Error('原对话地址不匹配');
@@ -580,13 +690,6 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         return { ok: true };
       });
     }
-    if (message.type === 'AIH_NOW') {
-      try { await chrome.tabs.sendMessage(tab.id, { type: 'AIH_CHECK_NOW' }); } catch {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['core.js', 'content.js'] });
-        await chrome.tabs.sendMessage(tab.id, { type: 'AIH_CHECK_NOW' });
-      }
-      return state(sender, message.tabId, message.token);
-    }
     return { ok: false, error: '未知操作' };
   })().then(respond, error => respond({ ok: false, error: error.message }));
   return true;
@@ -596,8 +699,18 @@ globalThis.AIHelperBackgroundAPI = {
   async helperControl(params = {}) {
     const action = String(params.action || 'status');
     if (action === 'status') {
+      if (Number.isInteger(params.tabId)) return state({}, params.tabId);
       const cfg = await settings();
       return { ok: true, version: C.VERSION, settings: cfg };
+    }
+    if (action === 'gemini-enable' || action === 'gemini-disable') {
+      await setGeminiEnabled(action === 'gemini-enable');
+      return { ok: true, action, settings: await settings() };
+    }
+    if (action === 'agent-timer') {
+      if (params.tabId !== undefined || params.windowId !== undefined) throw new Error('Agent 定时发送是全局设置，不接受单个标签页或窗口');
+      await setGeminiAgentTimer(params);
+      return { ok: true, action, scope: 'gemini-agent-all-tabs', settings: await settings() };
     }
     if (action === 'pause' || action === 'resume') {
       return await executionAll(action);
@@ -609,6 +722,9 @@ globalThis.AIHelperBackgroundAPI = {
       await mutate(async () => {
         const cfg = await settings();
         if (Number.isInteger(targetWindowId)) {
+          const targetTab = Number.isInteger(params.tabId) ? await chrome.tabs.get(params.tabId) : null;
+          if (targetTab && targetTab.windowId !== targetWindowId) throw new Error('标签页和窗口不匹配');
+          if (C.isGeminiUrl(targetTab?.url)) throw new Error('Gemini 请使用独立的全局开关');
           cfg.windows[targetWindowId] = action === 'enable';
           if (typeof params.prompt === 'string' && params.prompt.trim()) {
             const key = WINDOW_PREF + targetWindowId;
@@ -629,7 +745,8 @@ globalThis.AIHelperBackgroundAPI = {
     }
     if (action === 'check') {
       if (Number.isInteger(params.tabId)) {
-        await chrome.scripting.executeScript({ target: { tabId: params.tabId }, files: ['core.js', 'content.js'] });
+        const tab = await chrome.tabs.get(params.tabId);
+        await chrome.scripting.executeScript({ target: { tabId: params.tabId }, files: contentFiles(tab.url) });
         await chrome.tabs.sendMessage(params.tabId, { type: 'AIH_CHECK_NOW' });
         return { ok: true, action: 'check', tabId: params.tabId };
       }
@@ -659,7 +776,7 @@ chrome.runtime.onStartup.addListener(() => { void ready.then(() => mutate(async 
 })).then(() => { notify(true); globalThis.AIHelperBridge?.kick(); }); });
 void ready.then(() => globalThis.AIHelperBridge?.kick());
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
-  if (change.status === 'complete' && C.isChatUrl(tab.url)) {
-    void chrome.scripting.executeScript({ target: { tabId }, files: ['core.js', 'content.js'] }).then(() => chrome.tabs.sendMessage(tabId, { type: 'AIH_CONFIG' })).catch(() => {});
+  if (change.status === 'complete' && C.isSupportedUrl(tab.url)) {
+    void chrome.scripting.executeScript({ target: { tabId }, files: contentFiles(tab.url) }).then(() => chrome.tabs.sendMessage(tabId, { type: 'AIH_CONFIG' })).catch(() => {});
   }
 });

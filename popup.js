@@ -9,6 +9,14 @@ const ui = {
   refreshAll: document.getElementById("refresh-all"),
   refreshErrors: document.getElementById("refresh-errors"),
   current: document.getElementById("current-enabled"),
+  gemini: document.getElementById("gemini-enabled"),
+  geminiState: document.getElementById("gemini-state"),
+  agentTimer: document.getElementById("agent-timer-enabled"),
+  agentTimerState: document.getElementById("agent-timer-state"),
+  agentTimerSeconds: document.getElementById("agent-timer-seconds"),
+  agentTimerText: document.getElementById("agent-timer-text"),
+  agentTimerSave: document.getElementById("agent-timer-save"),
+  agentTimerSaveStatus: document.getElementById("agent-timer-save-status"),
   windowState: document.getElementById("window-state"),
   windowHeartbeat: document.getElementById("window-heartbeat"),
   windowHeartbeatHint: document.getElementById("window-heartbeat-hint"),
@@ -27,6 +35,8 @@ const popupTab = chrome.tabs.query({active:true,currentWindow:true}).then(tabs =
 const globalInput = document.getElementById("global-prompt");
 const globalSave = document.getElementById("save-global");
 let globalDirty = false;
+let agentTimerDirty = false;
+let agentTimerSaveTimer = null;
 globalInput.oninput = () => { globalDirty = true; globalSave.textContent = "保存全局提示词"; };
 globalSave.onclick = async () => {
   const prompt = globalInput.value;
@@ -58,7 +68,8 @@ function render(next = state) {
   const settings = state?.settings;
   const ready = Boolean(settings);
   const supported = state?.supported === true;
-  const windowReady = ready && supported && Number.isInteger(state.windowId);
+  const gemini = AIHelperCore.isGeminiUrl(state?.pageKey);
+  const windowReady = ready && supported && !gemini && Number.isInteger(state.windowId);
   ui.completionRule.textContent = `固定规则：${AIHelperCore.FIXED_COMPLETION_RULE}`;
   ui.version.textContent = state?.version || chrome.runtime.getManifest().version;
   ui.allStart.disabled = busy || !ready;
@@ -67,10 +78,20 @@ function render(next = state) {
   ui.executionResume.disabled = pausing || busy || !ready;
   ui.refreshAll.disabled = pausing || busy || !ready;
   ui.refreshErrors.disabled = pausing || busy || !ready;
+  ui.gemini.disabled = busy || !ready;
+  if (!busy) ui.gemini.checked = settings?.geminiEnabled === true;
+  ui.geminiState.textContent = !ready ? "读取中…" : settings.geminiEnabled ? "全局已开启" : "全局已关闭";
+  ui.agentTimer.disabled = ui.agentTimerSeconds.disabled = ui.agentTimerText.disabled = ui.agentTimerSave.disabled = !ready || busy;
+  if (!busy) {
+    ui.agentTimer.checked = settings?.geminiAgentTimerEnabled === true;
+    if (document.activeElement !== ui.agentTimerSeconds) ui.agentTimerSeconds.value = String(settings?.geminiAgentTimerSeconds ?? 30);
+    if (document.activeElement !== ui.agentTimerText && !agentTimerDirty) ui.agentTimerText.value = settings?.geminiAgentTimerText ?? "";
+  }
+  ui.agentTimerState.textContent = !ready ? "读取中…" : settings.geminiAgentTimerEnabled ? "已开启" : "独立关闭";
   ui.current.disabled = busy || !windowReady;
-  if (!busy) ui.current.checked = state?.enabled === true;
+  if (!busy) ui.current.checked = windowReady && state?.enabled === true;
   const independent = settings && Object.prototype.hasOwnProperty.call(settings.windows || {}, String(state.windowId));
-  ui.windowState.textContent = !supported ? "仅 chatgpt.com 有效" : !ready ? "读取中…" : `${state.enabled ? "已开启" : "已停止"} · ${independent ? "独立设置" : "跟随全部"}`;
+  ui.windowState.textContent = !supported || gemini ? "仅 ChatGPT 有效" : !ready ? "读取中…" : `${state.enabled ? "已开启" : "已停止"} · ${independent ? "独立设置" : "跟随全部"}`;
   const hasWindowHeartbeat = Number.isInteger(settings?.windowHeartbeatSeconds);
   const globalHeartbeat = settings?.globalHeartbeatSeconds ?? settings?.heartbeatSeconds ?? 30;
   ui.windowHeartbeat.disabled = !windowReady || busy;
@@ -80,7 +101,7 @@ function render(next = state) {
   ui.heartbeat.disabled = !ready || busy;
   ui.features.disabled = !windowReady || busy;
   ui.prompt.disabled = !windowReady;
-  ui.now.disabled = busy || !windowReady || !state.enabled;
+  ui.now.disabled = busy || !ready || !supported || !state.enabled;
   globalInput.disabled = globalSave.disabled = !ready;
   if (ready && !globalDirty) globalInput.value = settings.globalPrompt ?? "";
   if (ready) {
@@ -94,7 +115,7 @@ function render(next = state) {
     ui.prompt.placeholder = "留空使用全局提示词：" + (settings.globalPrompt || "");
   }
   const currentPageMessage = state?.status?.code === "load-error" ? state.status.message : state?.loading ? "正在读取当前页面…" : "";
-  const message = bulkSummary || currentPageMessage || (!ready ? "正在读取状态…" : settings.executionPaused ? "全部对话已暂停，等待一键继续" : !supported ? "当前页不支持，仅在 ChatGPT 对话中运行" : !state.enabled ? (state.status?.code === "completed" ? "已完成，当前窗口已停止" : state.status?.message?.includes("已收到回复") ? "当前窗口已停止 · 已收到回复" : "当前窗口已停止") : state.status?.message || (settings.heartbeatSeconds === 0 ? "持续监测中" : `等待检查 · 每 ${settings.heartbeatSeconds ?? 30} 秒${hasWindowHeartbeat ? "（独立）" : ""}`));
+  const message = bulkSummary || currentPageMessage || (!ready ? "正在读取状态…" : gemini ? (settings.geminiEnabled ? state.status?.message || "Gemini 自动允许与续发已全局开启" : "Gemini 自动允许与续发已全局关闭") : settings.executionPaused ? "全部对话已暂停，等待一键继续" : !supported ? "当前页不支持，仅在 ChatGPT 或 Gemini 网页中运行" : !state.enabled ? (state.status?.code === "completed" ? "已完成，当前窗口已停止" : state.status?.message?.includes("已收到回复") ? "当前窗口已停止 · 已收到回复" : "当前窗口已停止") : state.status?.message || (settings.heartbeatSeconds === 0 ? "持续监测中" : `等待检查 · 每 ${settings.heartbeatSeconds ?? 30} 秒${hasWindowHeartbeat ? "（独立）" : ""}`));
   ui.status.textContent = message;
   ui.status.title = message;
 }
@@ -143,7 +164,7 @@ async function act(message) {
   if (message.type === "AIH_NOW") { ui.status.textContent = "正在立即检查…"; ui.status.title = "正在立即检查…"; }
   try {
     const stopping = ((message.type === "AIH_ALL" || message.type === "AIH_WINDOW") && message.enabled === false) || (message.type === "AIH_EXECUTION_ALL" && message.action === "pause");
-    if (!stopping && !(await savePrompt())) throw new Error("提示词尚未保存，请保存成功后再开始");
+    if (message.type !== "AIH_GEMINI" && !stopping && !(await savePrompt())) throw new Error("提示词尚未保存，请保存成功后再开始");
     await enqueue(message, sequence);
     setError();
   } catch (error) {
@@ -183,6 +204,43 @@ ui.executionResume.addEventListener("click", () => act({ type: "AIH_EXECUTION_AL
 ui.refreshAll.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mode: "all" }));
 ui.refreshErrors.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mode: "errors" }));
 ui.current.addEventListener("change", () => act({ type: "AIH_WINDOW", windowId: state?.windowId, enabled: ui.current.checked }));
+ui.gemini.addEventListener("change", () => act({ type: "AIH_GEMINI", enabled: ui.gemini.checked }));
+async function saveAgentTimer() {
+  clearTimeout(agentTimerSaveTimer);
+  agentTimerSaveTimer = null;
+  const seconds = Number(ui.agentTimerSeconds.value);
+  const message = ui.agentTimerText.value;
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400) {
+    ui.agentTimerSaveStatus.textContent = "间隔须为 1–86400 秒";
+    setError("Gemini Agent 定时发送间隔请输入 1–86400 的整数秒");
+    return;
+  }
+  if (ui.agentTimer.checked && !message.trim()) {
+    ui.agentTimerSaveStatus.textContent = "请先填写发送文字";
+    setError("开启定时发送前，请填写自定义文字");
+    return;
+  }
+  ui.agentTimerSave.disabled = true;
+  ui.agentTimerSaveStatus.textContent = "保存中…";
+  try {
+    await enqueue({ type: "AIH_AGENT_TIMER", enabled: ui.agentTimer.checked, seconds, text: message });
+    agentTimerDirty = false;
+    ui.agentTimerSaveStatus.textContent = "已保存";
+    setError();
+  } catch (error) {
+    ui.agentTimerSaveStatus.textContent = "保存失败";
+    setError(error.message);
+  } finally { ui.agentTimerSave.disabled = !state?.settings; }
+}
+ui.agentTimer.addEventListener("change", () => { void saveAgentTimer(); });
+ui.agentTimerSeconds.addEventListener("change", () => { agentTimerDirty = true; void saveAgentTimer(); });
+ui.agentTimerText.addEventListener("input", () => {
+  agentTimerDirty = true;
+  ui.agentTimerSaveStatus.textContent = "未保存";
+  clearTimeout(agentTimerSaveTimer);
+  agentTimerSaveTimer = setTimeout(saveAgentTimer, 600);
+});
+ui.agentTimerSave.addEventListener("click", () => { void saveAgentTimer(); });
 ui.now.addEventListener("click", () => act({ type: "AIH_NOW" }));
 function commitWindowHeartbeat() {
   const raw = ui.windowHeartbeat.value.trim();

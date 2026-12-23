@@ -9,6 +9,13 @@ h1 { margin:0; font-size:16px; line-height:22px; font-weight:650; }
 #version,.muted { color:var(--muted); font-size:11px; }
 .row { justify-content:space-between; min-width:0; }
 .controls { padding-bottom:10px; border-bottom:1px solid var(--border); }
+.agent-timer { padding:8px 0 9px; border-bottom:1px solid var(--border); }
+.agent-timer-heading { min-height:24px; font-weight:550; }
+.agent-timer-interval { justify-content:flex-start; margin:6px 0; }
+.agent-timer-interval > label { flex:1; }
+#agent-timer-seconds { width:64px; height:27px; border:1px solid #cbd5e1; border-radius:5px; padding:3px 5px; background:#fff; color:var(--text); font:inherit; }
+#agent-timer-text { display:block; width:100%; min-height:48px; max-height:72px; resize:vertical; padding:6px 8px; border:1px solid #cbd5e1; border-radius:6px; background:#fff; color:var(--text); font:12px/1.4 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }
+.agent-timer-footer { margin-top:5px; min-height:26px; }
 .all-windows { min-height:29px; font-weight:550; }
 .button-group { display:flex; gap:6px; }
 .execution-controls { margin-top:8px; font-weight:550; }

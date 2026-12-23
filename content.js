@@ -1,7 +1,7 @@
 (async () => {
   'use strict';
   const C = globalThis.AIHelperCore;
-  if (!C || !C.isChatUrl(location.href)) return;
+  if (!C || (!C.isChatUrl(location.href) && !C.isDotUrl(location.href))) return;
   const resetKey = 'ai-helper:v2:reset-generation';
   const generation = (await chrome.storage.local.get(resetKey))[resetKey];
   if (generation && sessionStorage.getItem(resetKey) !== generation) {
@@ -33,6 +33,7 @@
   let completionTask = null;
   let completionReceipt = null;
   let executionEpoch = 0;
+  let bridgeCommandEpoch = 0;
   let executionHold = false;
   let resuming = false;
   let compatible = true;
@@ -43,6 +44,8 @@
   let lastStatus = null;
   let delivery = null;
   const clicked = new WeakSet();
+  const allowClickedAt = new WeakMap();
+  let autoAllowTimer = null, allowPollTimer = null;
   const retryTimes = new WeakMap();
   const OWN = 'ai-helper:v2:owned-draft';
   const ACK = 'ai-helper:v2:last-ack';
@@ -82,6 +85,11 @@
     return [...node.children].some(messageVisible);
   }
   function turns(role) {
+    if (C.isDotConversationUrl(location.href)) {
+      return dotMessageRows().filter(node => role === 'user'
+        ? node.classList.contains('self')
+        : node.getAttribute('data-dot-message') === 'true');
+    }
     const marked = [...document.querySelectorAll(`[data-message-author-role="${role}"]`)].filter(messageVisible);
     if (marked.length) return marked;
     const pattern = role === 'user' ? /^(你说|您说|You said)\s*[:：]/i : /^(ChatGPT\s*说|ChatGPT said|ChatGPT says)\s*[:：]/i;
@@ -92,7 +100,40 @@
     return [...new Set(nodes)];
   }
 
-  function turnText(node) { return C.normalizeText(node?.innerText || '').replace(/^(你说|您说|You said)[:：]\s*/i, ''); }
+  function dotMessageBody(node) {
+    const bodies = [...(node?.querySelectorAll('.message-text[data-dot-selectable-message="true"]') || [])];
+    return bodies.length === 1 ? bodies[0] : null;
+  }
+  function turnBodyClone(node) {
+    const body = C.isDotConversationUrl(location.href) ? dotMessageBody(node) : node;
+    if (!body) return null;
+    const clone = body.cloneNode(true);
+    clone.querySelectorAll('h4, button, [role="button"], [aria-hidden="true"], .sr-only, .message-meta, time, [data-message-timestamp], [data-markdown-copy="exclude"]').forEach(n => n.remove());
+    return clone;
+  }
+  function turnText(node) {
+    const body = C.isDotConversationUrl(location.href) ? dotMessageBody(node) : node;
+    return C.normalizeText(body?.innerText || '').replace(/^(你说|您说|You said)[:：]\s*/i, '');
+  }
+  function dotActivity() {
+    const indicators = [...conversationRoot().querySelectorAll('.working-indicator')]
+      .filter(node => !node.closest('article.message-row, nav, aside, [hidden], [inert], [aria-hidden="true"]'));
+    if (indicators.length !== 1) return null;
+    const indicator = indicators[0], bubble = indicator.querySelector('.typing-bubble');
+    if (!bubble) return null;
+    const flags = [indicator.getAttribute('data-visible'), bubble.getAttribute('data-active'), bubble.getAttribute('data-visible')];
+    if (flags.some(value => value === 'true')) return true;
+    return flags.every(value => value === 'false') ? false : null;
+  }
+  function dotReplyReady() {
+    if (!C.isDotConversationUrl(location.href) || dotActivity() !== false || !composer() || readOwned()?.clickedAt) return false;
+    const rows = dotMessageRows(), user = rows.filter(node => node.classList.contains('self')).at(-1);
+    const assistant = rows.filter(node => node.getAttribute('data-dot-message') === 'true').at(-1);
+    if (!user || !assistant || rows.indexOf(assistant) < rows.indexOf(user) || rows.at(-1) !== assistant) return false;
+    if ([user, assistant].some(node => node.classList.contains('pending') || !node.getAttribute('data-message-id')?.includes('~'))) return false;
+    return Boolean(turnText(assistant)) && !findAction('allow', true) && !findAction('retry', true);
+  }
+  function conversationIdleReady() { return C.isDotConversationUrl(location.href) ? dotReplyReady() : voiceReady(); }
   function conversationRoot() {
     return [...document.querySelectorAll('[aria-label="对话"], [aria-label="Conversation"], main, [role="main"]')].find(visible) || document.body;
   }
@@ -111,9 +152,16 @@
     const editor = composer(true), root = editor?.closest('form') || editor?.parentElement;
     return root ? [...root.querySelectorAll('button')] : [];
   }
-  function stopControls() { return composerButtons().filter(node => node.matches('button[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label="停止"], button[aria-label*="停止生成"]')); }
-  function stopButton() { return stopControls().find(usable) || null; }
-  function generating() { return stopControls().some(visible); }
+  function stopControls() {
+    return composerButtons().filter(node =>
+      node.matches('button[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label="停止"], button[aria-label*="停止生成"]') &&
+      !node.closest('[data-message-author-role], [data-turn-key], [data-testid^="conversation-turn-"], article.message-row, .message-text, pre, code, blockquote'));
+  }
+  function stopButton() { return stopControls().find(node => usable(node) && !node.closest('[aria-disabled="true"]')) || null; }
+  function generating() {
+    return stopControls().some(visible) || (C.isDotConversationUrl(location.href) &&
+      (dotActivity() === true || dotMessageRows().at(-1)?.classList.contains('pending') === true));
+  }
   function executionAllowed(epoch = null) { return compatible && (epoch === null ? !config.executionPaused && !executionHold : epoch === config.executionEpoch && epoch >= executionEpoch); }
   function targetManualEpoch() { return config.windows[String(activeWindowId)] !== false && job?.role === 'target' && job.sameTab === true && job.manualDelivery === true && job.phase !== 'confirmed' && job.executionEpoch === config.executionEpoch ? job.executionEpoch : null; }
   function interrupted() {
@@ -178,10 +226,35 @@
       await C.pruneConfirmed(job);
     }
   }
-  function currentAction(button) {
+  function currentAction(button, kind = null) {
     if (button.closest('nav, [role="navigation"], aside:not([role="alert"]):not([role="alertdialog"])')) return false;
     const users = turns('user');
     const last = users.at(-1);
+    if (kind === 'allow') {
+      if (button.closest('pre, code, blockquote, q, [contenteditable="true"]')) return false;
+      if (users.some(turn => turn.contains(button))) return false;
+      const pCard = permissionCardFor(button);
+      if (C.protectedPermission(pCard?.innerText || '')) return false;
+      if (C.isDotUrl(location.href)) {
+        const row = button.closest('article.message-row');
+        if (row) {
+          if (row.classList.contains('self')) return false;
+          return !last || Boolean(last.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        if (isToolPermissionCard(pCard)) return true;
+        return Boolean(last) && conversationRoot().contains(button) && Boolean(last.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING);
+      }
+      if (isToolPermissionCard(pCard)) {
+        return !last || last.contains(button) || !(button.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING) || Boolean(button.closest('[role="dialog"], [role="alertdialog"]'));
+      }
+    }
+    if (C.isDotConversationUrl(location.href)) {
+      if (!last || button.closest('pre, code, blockquote, q')) return false;
+      const row = button.closest('article.message-row');
+      if (row) return (kind === 'retry' && row === last) || (row.getAttribute('data-dot-message') === 'true' &&
+        Boolean(last.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING));
+      return conversationRoot().contains(button) && Boolean(last.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
     return !last || last.contains(button) || !(button.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING);
   }
   function roundEndNotice() {
@@ -209,8 +282,10 @@
       !users.some(turn => turn.contains(node)) && visible(node) && currentAction(node));
   }
   function cardFor(button) {
+    const row = C.isDotConversationUrl(location.href) ? button.closest('article.message-row') : null;
     let node = button.parentElement;
     for (let depth = 0; node && depth < 9 && node !== document.body; depth++, node = node.parentElement) {
+      if (row && !row.contains(node)) break;
       const text = C.normalizeText(node.innerText);
       if (text.length > 2400) break;
       if (node.matches('[role="dialog"], [role="alert"], [role="alertdialog"]') || /超时|失败|错误|异常|重试|再试|重置|允许|登录信息|error|failed|expired|unavailable|challenge|allow|credentials/i.test(text)) return node;
@@ -230,8 +305,75 @@
     return false;
   }
 
+  function isToolPermissionCard(node) {
+    if (!node) return false;
+    const text = C.normalizeText(node.innerText || '');
+    if (!text || text.length > 2400) return false;
+    if (C.protectedPermission(text)) return false;
+    const btns = [...node.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]')].filter(visible);
+    if (btns.length < 2) return false;
+    const hasAllow = btns.some(b => C.category(label(b)) === 'allow');
+    const hasDeny = btns.some(b => C.isDenyLabel?.(label(b)));
+    const hasPromptCopy = /请求了权限|requested permission|Allow .{1,80} to (?:run|use|call|access|execute)|允许.{1,60}(?:运行|使用|调用|执行|访问)|Remote Desktop Commander|Desktop Commander|Allow this tool for this (?:conversation|chat|session|thread)/i.test(text);
+    return hasAllow && (hasDeny || hasPromptCopy);
+  }
+  function permissionCardFor(button) {
+    const row = C.isDotUrl(location.href) ? button.closest('article.message-row') : null;
+    let node = button.parentElement;
+    for (let depth = 0; node && depth < 10 && node !== document.body; depth++, node = node.parentElement) {
+      if (row && !row.contains(node)) break;
+      if (node.querySelector('#prompt-textarea, textarea, [contenteditable="true"]')) break;
+      const text = C.normalizeText(node.innerText || '');
+      if (text.length > 2400) break;
+      if (isToolPermissionCard(node)) return node;
+    }
+    return cardFor(button);
+  }
+  function pickPreferredAllowButton(includeDisabled = false) {
+    const allBtns = [...document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]')];
+    const candidates = allBtns.filter(button =>
+      (includeDisabled ? visible(button) : usable(button)) &&
+      C.category(label(button)) === 'allow' &&
+      currentAction(button, 'allow') &&
+      !C.protectedPermission(permissionCardFor(button)?.innerText || '')
+    );
+    if (!candidates.length) return null;
+    const targetCard = permissionCardFor(candidates.at(-1));
+    const cardAllowBtns = targetCard ? candidates.filter(b => targetCard.contains(b)) : candidates;
+    const pool = cardAllowBtns.length ? cardAllowBtns : candidates;
+    const alwaysBtn = pool.find(b => C.isAlwaysAllowLabel?.(label(b)));
+    if (alwaysBtn) return alwaysBtn;
+    if (targetCard && isToolPermissionCard(targetCard)) {
+      const cardBtns = [...targetCard.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]')]
+        .filter(b => includeDisabled ? visible(b) : usable(b));
+      const onceIdx = cardBtns.findIndex(b => C.isAllowOnceLabel?.(label(b)));
+      const denyIdx = cardBtns.findIndex((b, idx) => idx > onceIdx && C.isDenyLabel?.(label(b)));
+      if (onceIdx >= 0 && denyIdx - onceIdx >= 2) {
+        const secondOption = cardBtns[onceIdx + 1];
+        if (secondOption && !C.isDenyLabel?.(label(secondOption))) return secondOption;
+      }
+    }
+    return pool.at(-1) || null;
+  }
+  function tryAutoAllow() {
+    if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return false;
+    if (!C.isHelperConversationUrl(location.href) && !C.isDotUrl(location.href)) return false;
+    if (permissionBlocked()) return false;
+    const button = pickPreferredAllowButton(false);
+    if (!button) return false;
+    const now = Date.now();
+    const prev = allowClickedAt.get(button) || 0;
+    if (now - prev < 4000) return false;
+    allowClickedAt.set(button, now);
+    clicked.add(button);
+    try { button.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+    button.click();
+    status('allowed', '已自动点击：' + (label(button) || '允许'));
+    return true;
+  }
   function findAction(kind, includeDisabled = false) {
-    if (kind === 'carry' && C.isConversationUrl(location.href)) {
+    if (kind === 'allow') return pickPreferredAllowButton(includeDisabled);
+    if (kind === 'carry' && C.isHelperConversationUrl(location.href)) {
       const latest = [turns('assistant').at(-1), turns('user').at(-1)].filter(Boolean);
       const notice = [...document.querySelectorAll('[role="alert"],[role="alertdialog"]')].find(node =>
         visible(node) && !node.closest('nav, form, [contenteditable], pre, blockquote, [data-message-author-role]') &&
@@ -240,7 +382,7 @@
       if (notice) return notice;
     }
     return [...document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]')].find(button => {
-      if (!(includeDisabled ? visible(button) : usable(button)) || !currentAction(button) || C.category(label(button)) !== kind) return false;
+      if (!(includeDisabled ? visible(button) : usable(button)) || !currentAction(button, kind) || C.category(label(button)) !== kind) return false;
       if (kind === 'carry') {
         if (turns('user').some(turn => turn.contains(button))) return false;
         const alert = button.closest('[role="alert"], [role="alertdialog"]');
@@ -255,7 +397,6 @@
         return false;
       }
       if (kind === 'retry' && /重置|reset/i.test(label(button))) return /超时|失败|错误|异常|expired|failed|error|unavailable|challenge|重置.*(?:连接|会话)/i.test(cardFor(button)?.innerText || '');
-      if (kind === 'allow') return !C.protectedPermission(cardFor(button)?.innerText || '');
       return true;
     }) || null;
   }
@@ -327,7 +468,7 @@
       try { document.execCommand('selectAll', false); } catch {}
     };
     const clearStaleRootDraftStorage = () => {
-      if (C.isConversationUrl(location.href)) return;
+      if (C.isConversationUrl(location.href) || C.isDotUrl(location.href)) return;
       try {
         for (let i = localStorage.length - 1; i >= 0; i--) {
           const k = localStorage.key(i);
@@ -376,7 +517,7 @@
     }
     return null;
   }
-  function responseSignature() { const users = turns('user'), assistants = turns('assistant'); return C.hash(currentPath + ':' + (turnIdentity(users.at(-1)) || users.length) + ':' + (turnIdentity(assistants.at(-1)) || assistants.length) + ':' + (assistants.at(-1)?.innerText || '')); }
+  function responseSignature() { const users = turns('user'), assistants = turns('assistant'); return C.hash(currentPath + ':' + (turnIdentity(users.at(-1)) || users.length) + ':' + (turnIdentity(assistants.at(-1)) || assistants.length) + ':' + (C.isDotConversationUrl(location.href) ? turnText(assistants.at(-1)) : assistants.at(-1)?.innerText || '')); }
   function atHandoffLanding() { return job?.role === 'target' && C.isHandoffLanding(location.href, job.targetUrl); }
   function readOwned() {
     try {
@@ -386,14 +527,15 @@
       return atHandoffLanding() || (value.path === location.pathname && job.targetConversationId === C.conversationId(location.href)) ? value : null;
     } catch { return null; }
   }
-  function turnIdentity(node) {
+  function turnIdentity(node, allowTestId = true) {
     if (!node) return null;
+    if (C.isDotConversationUrl(location.href)) return node.getAttribute('data-message-id') || null;
     for (const attr of ['data-turn-key', 'data-message-id', 'data-chatgpt-search-message-ids', 'data-chatgpt-search-unit-key', 'data-content-search-unit-key', 'data-content-search-turn-key']) {
       const root = node.closest(`[${attr}]`) || node.querySelector(`[${attr}]`);
       const value = root?.getAttribute(attr);
       if (value) return attr + ':' + value;
     }
-    return node.getAttribute('data-testid') || null;
+    return allowTestId ? node.getAttribute('data-testid') || null : null;
   }
   function rememberOwned(payload, signature, actualDraft = null) {
     sessionStorage.setItem(OWN, JSON.stringify({ payload, signature, path: location.pathname, actualDraft,
@@ -406,6 +548,8 @@
     const handoff = job?.role === 'target' && (job.phase !== 'confirmed' || job.receiptOnly);
     const candidates = handoff ? [...users].reverse() : users.length ? [users.at(-1)] : [];
     return candidates.find(turn => {
+      if (C.isDotConversationUrl(location.href) &&
+          (turn.classList.contains('pending') || !turn.getAttribute('data-message-id')?.includes('~'))) return false;
       const displayed = turnText(turn);
       if (!displayed.includes(expected)) {
         const snippets = new Set([...turn.querySelectorAll('code')].map(node => C.normalizeText(node.textContent)));
@@ -429,18 +573,20 @@
   function submitted(payload) { return Boolean(matchingSubmission(payload)); }
   function completedReply(user) {
     if (!user) return Boolean(completedAssistantWithoutUser());
+    if (C.isDotConversationUrl(location.href) && !dotReplyReady()) return false;
     if (generating() || interrupted() || stoppedWithoutReply() || findAction('retry', true) || findAction('carry', true)) return false;
     const assistant = turns('assistant').at(-1);
     if (!assistant || !(user.compareDocumentPosition(assistant) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
-    const clone = assistant.cloneNode(true);
-    clone.querySelectorAll('h4, button, [role="button"], [aria-hidden="true"], .sr-only').forEach(n => n.remove());
+    const clone = turnBodyClone(assistant);
+    if (!clone) return false;
     return Boolean(C.normalizeText(clone.textContent));
   }
   function completionProof() {
     const user = turns('user').at(-1), assistant = turns('assistant').at(-1);
-    if (!C.isConversationUrl(location.href) || !assistant || (!user && !completedAssistantWithoutUser()) || generating() || interrupted() || findAction('retry', true) || findAction('carry', true) || (user && !(user.compareDocumentPosition(assistant) & Node.DOCUMENT_POSITION_FOLLOWING))) return null;
-    const clone = assistant.cloneNode(true);
-    clone.querySelectorAll('h4, button, [role="button"], [aria-hidden="true"], .sr-only').forEach(node => node.remove());
+    if (!C.isHelperConversationUrl(location.href) || !assistant || (!user && !completedAssistantWithoutUser()) || generating() || interrupted() || findAction('retry', true) || findAction('carry', true) || (user && !(user.compareDocumentPosition(assistant) & Node.DOCUMENT_POSITION_FOLLOWING))) return null;
+    if (C.isDotConversationUrl(location.href) && !dotReplyReady()) return null;
+    const clone = turnBodyClone(assistant);
+    if (!clone) return null;
     if ([...clone.querySelectorAll('blockquote, pre, code, q')].some(node => node.textContent.trim())) return null;
     clone.querySelectorAll('br').forEach(node => node.replaceWith('\n'));
     clone.querySelectorAll('p, div, section, article, li, tr, h1, h2, h3, h5, h6').forEach(node => { node.prepend('\n'); node.append('\n'); });
@@ -660,6 +806,13 @@
   }
   async function deliverInComposer(payload, signature, manualEpoch) {
     const fromPage = syncPage();
+    const dotSource = C.isDotConversationUrl(location.href) ? {
+      userId: turnIdentity(turns('user').at(-1)), assistantId: turnIdentity(turns('assistant').at(-1)), signature,
+    } : null;
+    const dotCanSubmit = () => !dotSource || (dotReplyReady() &&
+      dotSource.userId === turnIdentity(turns('user').at(-1)) &&
+      dotSource.assistantId === turnIdentity(turns('assistant').at(-1)) &&
+      dotSource.signature === responseSignature() && !findAction('carry', true));
     const isCarry = job?.role === 'target' && job.phase !== 'confirmed';
     const handoff = isCarry ? job : null;
     if (isCarry && job.sameTab !== true) { status('waiting-source-redirect', '旧接续已保留，等待在原标签页接续'); return; }
@@ -689,7 +842,8 @@
     const staleRootDraft = isCarry && job?.role === 'target' && job.phase !== 'inserted' && job.phase !== 'confirmed' && !C.isConversationUrl(location.href);
     if (text && text !== expected && !known.includes(text) && !staleRootDraft && !(isCarry && await storedHandoffDraft(text))) { status('user-draft', '保留手动草稿，完整接续内容仍已保存'); return; }
     if (!permitted() || node !== composer() || draft(node) !== text) return;
-    if (delivery?.clickedAt && !text && !submitted(payload)) { status('waiting-confirmation', '已点击发送，等待页面确认'); return; }
+    if (delivery?.clickedAt && !submitted(payload)) { status('waiting-confirmation', '已点击发送，等待页面确认'); return; }
+    if (!dotCanSubmit()) { status('waiting-response', '等待当前 Dot 回复完成'); return; }
     if (text !== expected) {
       rememberOwned(payload, signature);
       if (!writeDraft(node, payload)) { rememberOwned(payload, signature, draft(node)); status('insert-incomplete', '原文填入未完整，保留备份并等待重试'); return; }
@@ -704,6 +858,7 @@
       if (!node) { await new Promise(resolve => setTimeout(resolve, 150)); continue; }
       if (!draft(node)) {
         if (generating() || delivery.clickedAt) { status('waiting-confirmation', '等待发送确认'); return; }
+        if (!dotCanSubmit()) { status('waiting-response', '等待当前 Dot 回复完成'); return; }
         if (!writeDraft(node, payload)) continue;
       }
       if (draft(node) !== expected) { status('user-draft', '草稿已变化，完整接续内容仍已保存'); return; }
@@ -720,6 +875,9 @@
     node = composer();
     button = node && sendButton(node);
     if (!button || draft(node) !== expected) return;
+    if (!dotCanSubmit()) {
+      status('waiting-response', 'Dot 状态已变化，等待当前回复'); return;
+    }
     delivery.clickedAt = Date.now();
     rememberOwned(payload, signature);
     button.click();
@@ -777,6 +935,7 @@
       if (await stopOnCompletion()) return;
       if (fromPage !== syncPage()) return;
       if (!executionAllowed()) { status('execution-paused', '对话已暂停，等待一键继续'); return; }
+      if (tryAutoAllow()) return;
       if (!enabled && targetManualEpoch() === null) { status('stopped', replyReceived ? '当前窗口已停止 · 已收到回复' : '当前窗口已停止'); return; }
       if (lastSubmissionAt > submissionBeforeCheck || (!manual && lastSubmissionAt && Date.now() - lastSubmissionAt < Math.max(config.heartbeatSeconds * 1000, 1000))) return;
       if (!force && config.heartbeatSeconds > 0 && now - lastCheck < config.heartbeatSeconds * 1000) return;
@@ -785,14 +944,12 @@
       const recapture = job?.role === 'source' && job.targetTabId && !['confirmed', 'sending'].includes(job.phase) && (!['page-selection','last-reply'].includes(job.captureMethod) || job.sameTab !== true) && findAction('carry', true);
       if (job?.role === 'source' && job.targetTabId && !recapture) { status('source-history', '当前是原对话，接续记录已保留'); return; }
       const targetJob = job?.role === 'target' && job.phase !== 'confirmed';
-      if (!C.isConversationUrl(location.href) && !targetJob) { status('empty', '空对话等待初始化'); return; }
+      if (!C.isHelperConversationUrl(location.href) && !targetJob) { status('empty', '空对话等待初始化'); return; }
       if (permissionBlocked()) { status('manual-permission', 'Chrome 访问授权等待手动确认'); return; }
       if (clickLogin()) return;
-      if (config.features.allow) {
-        const button = findAction('allow');
-        if (button && !clicked.has(button)) { clicked.add(button); button.click(); status('allowed', '已点击允许'); return; }
-      }
+      if (tryAutoAllow()) return;
       if (findAction('carry', true)) {
+        if (C.isDotConversationUrl(location.href)) { status('dot-length-limit', 'Dot 已到长度上限，原线程已保留'); return; }
         if (!config.features.carry) { status('length-limit', '对话超长，接续功能已关闭'); return; }
         const copy = await copyForHandoff(recapture);
         if (fromPage !== syncPage()) return;
@@ -820,7 +977,7 @@
           return;
         }
       }
-      if (config.features.scroll && C.isConversationUrl(location.href)) scrollBottom();
+      if (config.features.scroll && C.isHelperConversationUrl(location.href)) scrollBottom();
       if (generating()) { status('generating', '正在回复，等待结束'); return; }
       if (interrupted()) { status('interrupted', '连接中断，等待完整答复'); return; }
       if (targetJob) {
@@ -840,7 +997,7 @@
       if (!manual && sessionStorage.getItem(SENT + currentPath) === signature && !owned) { status(replyReceived ? 'reply-received' : 'waiting-response', replyReceived ? '已收到回复，本轮已处理' : '已处理当前状态'); return; }
       const prompt = C.effectivePrompt(config.prompt);
       if (draft() && ![config.prompt, prompt, owned?.payload].filter(Boolean).map(C.normalizeText).includes(draft())) { status('user-draft', '输入框有手动草稿'); return; }
-      if (!notice && !voiceReady() && !owned && ![config.prompt, prompt].map(C.normalizeText).includes(draft())) { status('waiting-idle', '等待对话空闲'); return; }
+      if (!notice && !conversationIdleReady() && !owned && ![config.prompt, prompt].map(C.normalizeText).includes(draft())) { status('waiting-idle', '等待对话空闲'); return; }
       if (manual) {
         const key = 'ai-helper:v2:manual-at:' + currentPath;
         if (Date.now() - Number(sessionStorage.getItem(key) || 0) < 3000) { status('manual-cooldown', '已执行本次手动检查，请等待发送结果'); return; }
@@ -865,15 +1022,24 @@
   function schedule() {
     clearInterval(timer);
     timer = null;
+    clearInterval(allowPollTimer);
+    allowPollTimer = null;
+    if (config.features.allow && executionAllowed()) {
+      allowPollTimer = setInterval(() => { tryAutoAllow(); }, 1500);
+    }
     if (!enabled && targetManualEpoch() === null) return;
     timer = setInterval(() => { void check(); }, config.heartbeatSeconds === 0 ? 1000 : Math.max(250, Math.min(config.heartbeatSeconds * 1000, 1000)));
   }
   async function pauseExecution(epoch) {
     await refresh();
     if (epoch !== config.executionEpoch || epoch !== executionEpoch) return { ok: true, changed: false, reason: 'superseded' };
-    if (!C.isConversationUrl(location.href) && !(job?.role === 'target' && job.phase !== 'confirmed')) return { ok: true, changed: false, reason: 'empty' };
+    if (!C.isHelperConversationUrl(location.href) && !(job?.role === 'target' && job.phase !== 'confirmed')) return { ok: true, changed: false, reason: 'empty' };
     const button = stopButton();
     if (button) button.click();
+    if (!button && C.isDotConversationUrl(location.href) && dotActivity() !== false) {
+      status('execution-paused', '自动辅助已暂停，当前回复未确认停止');
+      return { ok: true, changed: false, reason: 'helper-paused', generationStopped: false };
+    }
     status('execution-paused', '对话已暂停，等待一键继续');
     return { ok: true, changed: Boolean(button), reason: button ? 'paused' : 'idle' };
   }
@@ -897,11 +1063,12 @@
       const recapture = job?.role === 'source' && job.targetTabId && !['confirmed', 'sending'].includes(job.phase) && (!['page-selection','last-reply'].includes(job.captureMethod) || job.sameTab !== true) && findAction('carry', true);
       if ((job?.role === 'source' && job.targetTabId && !recapture) || job?.role === 'duplicate') return { ok: true, changed: false, reason: 'forwarded' };
       const targetJob = job?.role === 'target' && job.phase !== 'confirmed';
-      if (!C.isConversationUrl(location.href) && !targetJob) return { ok: true, changed: false, reason: 'empty' };
+      if (!C.isHelperConversationUrl(location.href) && !targetJob) return { ok: true, changed: false, reason: 'empty' };
       if (interrupted() || permissionBlocked() || findAction('retry')) return { ok: true, changed: false, reason: 'blocked' };
       const owned = readOwned();
       const carry = findAction('carry', true);
       if (carry) {
+        if (C.isDotConversationUrl(location.href)) { status('dot-length-limit', 'Dot 已到长度上限，原线程已保留'); return { ok: true, changed: false, reason: 'dot-length-limit' }; }
         if (!config.features.carry) return { ok: true, changed: false, reason: 'carry-disabled' };
         const text = draft();
         if (text && ![config.prompt, C.effectivePrompt(config.prompt), job?.prompt, job?.previousPayload, owned?.payload, owned?.actualDraft].filter(Boolean).map(C.normalizeText).includes(text)) return { ok: true, changed: false, reason: 'user-draft' };
@@ -915,7 +1082,7 @@
       }
       if (targetJob && !atHandoffLanding()) return { ok: true, changed: false, reason: 'waiting-confirmation' };
       const notice = !targetJob && roundEndNotice();
-      if (!targetJob && !notice && ((!turns('user').length && !completedAssistantWithoutUser()) || (!voiceReady() && !stoppedWithoutReply() && !owned))) return { ok: true, changed: false, reason: 'not-idle' };
+      if (!targetJob && !notice && ((!turns('user').length && !completedAssistantWithoutUser()) || (!conversationIdleReady() && !stoppedWithoutReply() && !owned))) return { ok: true, changed: false, reason: 'not-idle' };
       const payload = targetJob ? job.payload : C.effectivePrompt(config.prompt);
       if (!payload?.trim()) return { ok: true, changed: false, reason: 'prompt-empty' };
       const text = draft();
@@ -935,6 +1102,22 @@
   }
   // ---- Local Orchestration Bridge DOM Controls (strictly explicit commands) ----
   function bridgeSleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+  function bridgeCommandGuard(params = {}) {
+    const commandEpoch = bridgeCommandEpoch;
+    if (params.deadline != null && (!Number.isFinite(params.deadline) || params.deadline <= 0)) {
+      throw Object.assign(new Error('Invalid command deadline'), { code: 'INVALID_DEADLINE' });
+    }
+    const deadline = Math.min(params.deadline ?? Infinity, Date.now() + 45_000);
+    const assertActive = () => {
+      if (!alive()) throw Object.assign(new Error('Extension was updated'), { code: 'EXTENSION_UPDATED' });
+      if (commandEpoch !== bridgeCommandEpoch) throw Object.assign(new Error('Browser command was cancelled by stop'), { code: 'COMMAND_CANCELLED' });
+      if (Date.now() >= deadline) {
+        throw Object.assign(new Error('Browser command deadline expired'), { code: 'COMMAND_DEADLINE_EXCEEDED' });
+      }
+    };
+    assertActive.deadline = deadline;
+    return assertActive;
+  }
   function bridgeExtractTurnText(turn) {
     if (!turn) return '';
     const parts = [...turn.querySelectorAll('.markdown, [data-message-content]')].filter(node => messageVisible(node));
@@ -953,19 +1136,36 @@
     try { return holder.innerText.trim(); } finally { holder.remove(); }
   }
   function bridgeModelButton() {
-    const exact = [...document.querySelectorAll('[data-testid="model-switcher-dropdown-button"], [data-testid*="model-switcher"], button[aria-label*="模型选择器"], button[aria-label*="Model selector" i], button[aria-label*="选择模型"], button[aria-label*="Switch model" i]')].find(usable);
-    if (exact) return exact;
-    const header = document.querySelector('header, [role="banner"], #page-header, main') || document.body;
-    const byAttr = [...header.querySelectorAll('button')].find(node =>
-      usable(node) && !node.closest('form') && /(ChatGPT|GPT|5\.\d|o1|o3|o4|Sol|Thinking|Pro|Instant|Plus|Auto)/i.test(label(node)) &&
-      (node.getAttribute('aria-haspopup') || node.hasAttribute('aria-expanded') || node.getAttribute('data-testid')?.includes('model'))
+    const nodes = [...document.querySelectorAll('button, [role="button"], [aria-haspopup], [data-testid*="model"]')].filter(usable);
+    const exact = nodes.find(node =>
+      node.matches('[data-testid="model-switcher-dropdown-button"], [data-testid*="model-switcher"], [aria-label*="模型选择器"], [aria-label*="Model selector" i], [aria-label*="选择模型"], [aria-label*="Switch model" i], [aria-label*="model picker" i]')
     );
+    if (exact) return exact;
+
+    // Current ChatGPT places the active model control beside/inside the composer
+    // (e.g. Instant / Thinking) rather than exposing the old header switcher.
+    const editor = composer(true);
+    const composerRoots = new Set();
+    for (let root = editor, depth = 0; root && depth < 9; root = root.parentElement, depth++) composerRoots.add(root);
+    const composerCandidates = nodes.filter(node => [...composerRoots].some(root => root.contains(node)));
+    const modelLabel = /^(?:instant|thinking|auto|pro|gpt(?:[- ]?\d+(?:\.\d+)?)?|o[134](?:[- ]?(?:mini|pro))?)(?:\s|$)/i;
+    const composerModel = composerCandidates.find(node => {
+      const text = label(node);
+      return modelLabel.test(text) && !/(send|voice|microphone|upload|attach|停止|发送|语音|上传|附件)/i.test(text);
+    });
+    if (composerModel) return composerModel;
+
+    const candidates = nodes.filter(node => !node.closest('[data-message-author-role], nav, aside'));
+    const byAttr = candidates.find(node => {
+      const text = label(node);
+      const testId = node.getAttribute('data-testid') || '';
+      const hasMenu = Boolean(node.getAttribute('aria-haspopup') || node.hasAttribute('aria-expanded') || /model|switcher/i.test(testId));
+      return hasMenu && /(ChatGPT|GPT|模型|model|选择|thinking|reasoning|5\.\d|o1|o3|o4|Pro|Instant|Auto)/i.test(text);
+    });
     if (byAttr) return byAttr;
-    return [...header.querySelectorAll('button')].find(node =>
-      usable(node) && !node.closest('form, nav, aside, [data-message-author-role]') &&
-      /^(ChatGPT|GPT|5\.\d|o[134])/i.test(label(node))
-    ) || null;
+    return candidates.find(node => /^(ChatGPT|GPT|5\.\d|o[134]|Instant|Thinking|Auto)/i.test(label(node))) || null;
   }
+
   function bridgeAuthAndChallenge() {
     const bodyText = C.normalizeText((document.body?.innerText || '').slice(0, 2000));
     const challengeDetected = Boolean(
@@ -1043,6 +1243,9 @@
     const chatSnap = modeBtnSnapshot(chatBtn);
     const workSnap = modeBtnSnapshot(workBtn);
     const hasModeToggle = Boolean(chatBtn && workBtn);
+    if (C.isDotUrl(location.href)) {
+      return { mode: 'dot', reason: 'dot_url', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
+    }
     if (C.isConversationUrl(location.href)) {
       return { mode: 'chat', reason: 'conversation_url', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
     }
@@ -1084,16 +1287,69 @@
     }
     return { mode: 'unknown', reason: 'indeterminate', hasModeToggle, urlPath: pathname, chatBtn: chatSnap, workBtn: workSnap };
   }
-  async function bridgeEnsureChatMode() {
+  async function bridgeEnsureChatMode(params = {}, assertActive = bridgeCommandGuard(params)) {
+    assertActive();
+    const beforeUrl = location.href;
     const before = bridgePageModeState();
+    const wasDotPage = C.isDotUrl(beforeUrl);
+    if (wasDotPage && params.recoverDot !== true) {
+      return { ok: false, code: 'CROSS_TALK_DOT_URL', switched: false, url: beforeUrl, error: 'Normal ChatGPT session landed on a Dot URL' };
+    }
+    if (wasDotPage) {
+      const isNewChatControl = node => {
+        const text = C.normalizeText(node.getAttribute('aria-label') || node.getAttribute('title') || label(node));
+        return node.matches('[data-testid="create-new-chat-button"], [data-initial-home-action="new-chat"]') ||
+          /^(new chat|new conversation|start a new chat|新聊天|新对话|新對話)$/i.test(text);
+      };
+      const deadline = Math.min(assertActive.deadline, Date.now() + Math.min(15000, Math.max(1, Number(params.timeoutMs) || 15000)));
+      let clickedNewChat = false;
+      while (Date.now() < deadline) {
+        assertActive();
+        const after = bridgePageModeState();
+        if (!C.isDotUrl(location.href) && after.mode === 'chat' && composer()) {
+          return { ok: true, switched: true, changed: true, recoveredFromDot: true, beforeUrl, url: location.href, beforeMode: before.mode, ...after };
+        }
+        // The sidebar is already visible on /dots/home while the selected
+        // Dot is still being restored. Clicking then can be overwritten by that restore.
+        const dotReady = document.readyState === 'complete' &&
+          C.isDotUrl(location.href) && C.dotIds(location.href)?.dotId !== 'home' && Boolean(composer());
+        if (!clickedNewChat && dotReady) {
+          const controls = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(usable);
+          const newChat = controls.find(node => node.matches('[data-initial-home-action="new-chat"], [data-testid="create-new-chat-button"]')) ||
+            controls.find(isNewChatControl);
+          if (newChat) {
+            assertActive();
+            newChat.click();
+            clickedNewChat = true;
+          }
+        }
+        await bridgeSleep(Math.min(250, Math.max(0, deadline - Date.now())));
+        assertActive();
+      }
+      const after = bridgePageModeState();
+      return {
+        ok: false,
+        code: clickedNewChat ? 'DOT_RECOVERY_NOT_READY' : 'DOT_RECOVERY_CONTROL_UNAVAILABLE',
+        switched: clickedNewChat,
+        changed: clickedNewChat,
+        recoveredFromDot: false,
+        beforeUrl,
+        url: location.href,
+        beforeMode: before.mode,
+        ...after,
+        error: clickedNewChat ? 'New chat did not become ready after leaving the Dot page' : 'New chat control did not become available on a ready Dot page',
+      };
+    }
     if (before.mode === 'chat') {
       return { ok: true, switched: false, ...before };
     }
     const { chatBtn } = findModeButtons();
     if (chatBtn) {
+      assertActive();
       chatBtn.click();
       for (let i = 0; i < 30; i++) {
         await bridgeSleep(250);
+        assertActive();
         const cur = bridgePageModeState();
         if (cur.mode === 'chat' && (composer() || C.isConversationUrl(location.href))) {
           return { ok: true, switched: true, beforeMode: before.mode, ...cur };
@@ -1113,6 +1369,38 @@
       error: `Failed to switch page from ${before.mode} mode to chat mode (current=${after.mode}, reason=${after.reason})`,
     };
   }
+  async function bridgeEnsureWorkMode(assertActive = bridgeCommandGuard()) {
+    assertActive();
+    const before = bridgePageModeState();
+    if (before.mode === 'work') {
+      return { ok: true, switched: false, ...before };
+    }
+    const { workBtn } = findModeButtons();
+    if (workBtn) {
+      assertActive();
+      workBtn.click();
+      for (let i = 0; i < 30; i++) {
+        await bridgeSleep(250);
+        assertActive();
+        const cur = bridgePageModeState();
+        if (cur.mode === 'work' && composer()) {
+          return { ok: true, switched: true, beforeMode: before.mode, ...cur };
+        }
+      }
+    }
+    const after = bridgePageModeState();
+    if (after.mode === 'work') {
+      return { ok: true, switched: before.mode !== 'work', beforeMode: before.mode, ...after };
+    }
+    return {
+      ok: false,
+      code: 'WORK_MODE_SWITCH_FAILED',
+      switched: false,
+      beforeMode: before.mode,
+      ...after,
+      error: `Failed to switch page from ${before.mode} mode to work mode (current=${after.mode}, reason=${after.reason})`,
+    };
+  }
   function bridgeReasoningState() {
     const control = reasoningControl();
     if (!control) return { available: false, effort: null, label: null };
@@ -1123,7 +1411,7 @@
       expanded: control.getAttribute('aria-expanded') === 'true',
     };
   }
-  const RATE_LIMIT_RE = /我们正在快速检查|请稍后再试.{0,24}\d{1,2}[:：]\d{2}|(?:在|于)?\s*\d{1,2}[:：]\d{2}\s*(?:后|之后)重试|已达到.{0,20}(?:使用)?限额|usage limit|limit reached|too many requests|rate limit|we(?:'|’)re doing a quick check|try again after|resets? at|暂时无法加载|受到临时限制/i;
+  const RATE_LIMIT_RE = /我们正在快速检查|请稍后再试.{0,24}\d{1,2}[:：]\d{2}|(?:在|于)?\s*\d{1,2}[:：]\d{2}\s*(?:后|之后)重试|已达到.{0,20}(?:使用)?限额|usage limit|limit reached|too many requests|rate limit|we(?:'|’)re doing a quick check|try again after|resets? at|暂时无法加载|受到临时限制|unusual activity|please try again later/i;
   function formatLocalIso(d) {
     const pad = n => String(n).padStart(2, '0');
     const off = -d.getTimezoneOffset();
@@ -1196,6 +1484,35 @@
         }
       }
     }
+    const assistantTurns = [...document.querySelectorAll('[data-message-author-role="assistant"]')].filter(visible);
+    const lastAssistant = assistantTurns[assistantTurns.length - 1] || null;
+    if (lastAssistant) {
+      const turnScope = lastAssistant.closest('article') || lastAssistant.parentElement || lastAssistant;
+      const alertSelectors = '[role="alert"], [data-testid*="error" i], [class*="error" i], [class*="danger" i], [class*="alert" i]';
+      for (const n of turnScope.querySelectorAll(alertSelectors)) {
+        if (seen.has(n) || !visible(n)) continue;
+        seen.add(n);
+        if (n.closest('pre, code, blockquote, .markdown, [role="menu"], [role="listbox"], [role="dialog"]')) continue;
+        const txt = C.normalizeText(n.innerText || '');
+        if (txt.length >= 6 && txt.length <= 280 && RATE_LIMIT_RE.test(txt)) {
+          candidates.push(txt);
+        }
+      }
+      for (const btn of turnScope.querySelectorAll('button, [role="button"]')) {
+        if (!visible(btn)) continue;
+        const btnTxt = C.normalizeText(btn.innerText || btn.getAttribute('aria-label') || '');
+        if (!/^(重试|Retry|Try again|Regenerate)$/i.test(btnTxt)) continue;
+        let box = btn.parentElement;
+        for (let depth = 0; depth < 3 && box && box !== turnScope; depth += 1, box = box.parentElement) {
+          if (box.closest('pre, code, blockquote, .markdown')) continue;
+          const txt = C.normalizeText(box.innerText || '');
+          if (txt.length >= 6 && txt.length <= 280 && RATE_LIMIT_RE.test(txt)) {
+            candidates.push(txt);
+            break;
+          }
+        }
+      }
+    }
     if (!comp) {
       const rootEl = conversationRoot();
       const topTxt = C.normalizeText((rootEl?.innerText || '').slice(0, 600));
@@ -1208,25 +1525,123 @@
     const parsed = parseRateLimitTime(matched);
     return { rateLimited: true, text: matched.slice(0, 260), ...parsed };
   }
-  function bridgeReadMessages(last = 3) {
-    const { authRequired, challengeDetected } = bridgeAuthAndChallenge();
-    const userNodes = turns('user');
-    const assistantNodes = turns('assistant');
-    const combined = [
-      ...userNodes.map(node => ({ role: 'user', node })),
-      ...assistantNodes.map(node => ({ role: 'assistant', node })),
-    ].sort((a, b) => {
-      if (a.node === b.node) return 0;
-      const pos = a.node.compareDocumentPosition(b.node);
-      return (pos & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
-    }).map((item, index) => ({
+  function dotMessageRows() {
+    const rows = [...document.querySelectorAll('article.message-row[data-message-id], article[data-dot-message][data-message-id], article.message-row')];
+    const seen = new Set();
+    return rows.filter(node => {
+      if (!messageVisible(node) || seen.has(node)) return false;
+      seen.add(node);
+      return true;
+    });
+  }
+  function extractDotMessage(article, index) {
+    const messageId = article.getAttribute('data-message-id') || `dot-row-${index}`;
+    const isDotMsg = article.getAttribute('data-dot-message') === 'true';
+    const isSelf = article.classList.contains('self');
+    const role = isDotMsg ? 'assistant' : (isSelf ? 'user' : 'assistant');
+    const senderId = article.getAttribute('aria-labelledby');
+    const timeId = article.getAttribute('aria-describedby');
+    const senderEl = senderId ? document.getElementById(senderId) : null;
+    const timeEl = timeId ? document.getElementById(timeId) : null;
+    const sender = senderEl ? C.normalizeText(senderEl.innerText || senderEl.textContent || '') : null;
+    const timestamp = timeEl ? C.normalizeText(timeEl.innerText || timeEl.textContent || '') : null;
+
+    const bubble = dotMessageBody(article) || article.querySelector('.message-bubble-wrap') || article;
+    const holder = document.createElement('div');
+    holder.style.cssText = 'position:fixed;left:-100000px;top:0;pointer-events:none';
+    const clone = bubble.cloneNode(true);
+    if (senderId) clone.querySelectorAll(`[id="${CSS.escape(senderId)}"]`).forEach(n => n.remove());
+    if (timeId) clone.querySelectorAll(`[id="${CSS.escape(timeId)}"]`).forEach(n => n.remove());
+    clone.querySelectorAll('button,[role="button"],[aria-hidden="true"],.sr-only,[role="alert"],details:not([open]),.message-meta,time,[data-message-timestamp],[data-markdown-copy="exclude"]').forEach(n => n.remove());
+    for (const link of clone.querySelectorAll('a[href]')) {
+      if (/^https?:/.test(link.href) && !link.textContent.includes(link.href)) link.append(' (' + link.href + ')');
+    }
+    holder.append(clone);
+    document.body.append(holder);
+    let text = '';
+    try { text = holder.innerText.trim(); } finally { holder.remove(); }
+
+    const attachments = [];
+    for (const el of article.querySelectorAll('button, a[href]')) {
+      const aria = C.normalizeText(el.getAttribute('aria-label') || '');
+      const href = el.getAttribute('href') || null;
+      if (/^(下载|打开|Download|Open)\s+/i.test(aria) || (href && el.hasAttribute('download'))) {
+        attachments.push({ label: aria || C.normalizeText(el.innerText || ''), href });
+      }
+    }
+    return {
       index,
-      role: item.role,
-      id: turnIdentity(item.node),
-      text: item.role === 'user' ? turnText(item.node) : bridgeExtractTurnText(item.node),
-    }));
-    const limit = Number.isInteger(last) && last >= 0 ? last : 3;
-    const messages = limit === 0 ? [] : combined.slice(-limit);
+      role,
+      id: messageId,
+      messageId,
+      sender,
+      timestamp,
+      text,
+      ...(attachments.length ? { attachments } : {}),
+    };
+  }
+  function bridgeReadMessages(lastOrParams = 3) {
+    tryAutoAllow();
+    const opts = (lastOrParams && typeof lastOrParams === 'object') ? lastOrParams : { last: lastOrParams };
+    const sinceMessageId = typeof opts.sinceMessageId === 'string' && opts.sinceMessageId.trim() ? opts.sinceMessageId.trim() : null;
+    const isDot = C.isDotUrl(location.href);
+    const dotInfo = isDot ? C.dotIds(location.href) : null;
+    const dotActivityState = isDot ? dotActivity() : null;
+    const { authRequired, challengeDetected } = bridgeAuthAndChallenge();
+
+    let combined = [];
+    let userCount = 0;
+    let assistantCount = 0;
+    if (isDot) {
+      combined = dotMessageRows().map((article, idx) => extractDotMessage(article, idx));
+      userCount = combined.filter(m => m.role === 'user').length;
+      assistantCount = combined.filter(m => m.role === 'assistant').length;
+    } else {
+      const userNodes = turns('user');
+      const assistantNodes = turns('assistant');
+      userCount = userNodes.length;
+      assistantCount = assistantNodes.length;
+      combined = [
+        ...userNodes.map(node => ({ role: 'user', node })),
+        ...assistantNodes.map(node => ({ role: 'assistant', node })),
+      ].sort((a, b) => {
+        if (a.node === b.node) return 0;
+        const pos = a.node.compareDocumentPosition(b.node);
+        return (pos & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
+      }).map((item, index) => {
+        const id = turnIdentity(item.node);
+        return {
+          index,
+          role: item.role,
+          id,
+          messageId: id,
+          text: item.role === 'user' ? turnText(item.node) : bridgeExtractTurnText(item.node),
+        };
+      });
+    }
+
+    const defaultLimit = sinceMessageId ? 50 : 3;
+    const limit = Number.isInteger(opts.last) && opts.last >= 0 ? opts.last : defaultLimit;
+    let cursorFound = null;
+    let cursorMissed = false;
+    let messages = [];
+    if (sinceMessageId) {
+      const cursorIdx = combined.findIndex(m => m.messageId === sinceMessageId || m.id === sinceMessageId);
+      if (cursorIdx >= 0) {
+        cursorFound = true;
+        const delta = combined.slice(cursorIdx + 1);
+        messages = limit === 0 ? [] : (delta.length > limit ? delta.slice(-limit) : delta);
+      } else {
+        cursorFound = false;
+        cursorMissed = true;
+        messages = limit === 0 ? [] : combined.slice(-limit);
+      }
+    } else {
+      messages = limit === 0 ? [] : combined.slice(-limit);
+    }
+    const latestMessageId = combined.at(-1)?.messageId || null;
+    const latestUserMessageId = combined.filter(m => m.role === 'user').at(-1)?.messageId || null;
+    const latestAssistantMessageId = combined.filter(m => m.role === 'assistant').at(-1)?.messageId || null;
     const lastAssistant = combined.filter(m => m.role === 'assistant').at(-1);
     const contentDigest = C.hash(combined.map(m => m.role + ':' + (m.text || '').slice(-400)).join('|'));
     const modelBtn = bridgeModelButton();
@@ -1290,18 +1705,29 @@
       model: modelBtn ? label(modelBtn) : null,
       reasoningEffort: isProEffortText(reasoning.label) ? 'pro' : (reasoning.effort || reasoning.label),
       reasoningControl: reasoning,
-      userTurns: userNodes.length,
-      assistantTurns: assistantNodes.length,
+      isDot,
+      dot: dotInfo,
+      ...(isDot ? { dotActivity: dotActivityState, replyReady: dotActivityState === false && dotReplyReady() } : {}),
+      totalMessages: combined.length,
+      latestMessageId,
+      latestUserMessageId,
+      latestAssistantMessageId,
+      sinceMessageId,
+      cursorFound,
+      cursorMissed,
+      userTurns: userCount,
+      assistantTurns: assistantCount,
       messages,
-      ...(limit > 0 && messages.length === 0 ? { pageText: C.normalizeText((conversationRoot()?.innerText || '').slice(0, 3000)) } : {}),
+      ...(limit > 0 && messages.length === 0 && !sinceMessageId ? { pageText: C.normalizeText((conversationRoot()?.innerText || '').slice(0, 3000)) } : {}),
     };
   }
-  function bridgeCloseMenus() {
+  function bridgeCloseMenus(assertActive = () => {}) {
+    assertActive();
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
     const control = reasoningControl();
-    if (control?.getAttribute('aria-expanded') === 'true') control.click();
+    if (control?.getAttribute('aria-expanded') === 'true') { assertActive(); control.click(); }
     const modelBtn = bridgeModelButton();
-    if (modelBtn?.getAttribute('aria-expanded') === 'true') modelBtn.click();
+    if (modelBtn?.getAttribute('aria-expanded') === 'true') { assertActive(); modelBtn.click(); }
   }
   function bridgeEffortMatchers(raw) {
     const key = String(raw || '').trim().toLowerCase();
@@ -1361,8 +1787,8 @@
     if (effortAttr && matcher.attr.test(effortAttr)) return true;
     return matcher.text.test(t);
   }
-  async function bridgeInspect(params = {}) {
-    const base = bridgeReadMessages(params.last ?? 3);
+  async function bridgeInspect(params = {}, assertActive = bridgeCommandGuard(params)) {
+    const base = bridgeReadMessages({ last: params.last ?? 3, sinceMessageId: params.sinceMessageId || null });
     if (!params.openMenu) return base;
     let availableEffortOptions = [];
     let sliderInfo = null;
@@ -1370,8 +1796,10 @@
     const control = reasoningControl();
     if (control) {
       if (control.getAttribute('aria-expanded') !== 'true') {
+        assertActive();
         control.click();
         await bridgeSleep(280);
+        assertActive();
       }
       const row = [...document.querySelectorAll('[data-reasoning-slider="true"], [role="menuitem"][aria-label="强度"]')].find(usable);
       if (row) {
@@ -1411,8 +1839,9 @@
           checked: node.getAttribute('aria-checked'),
           role: node.getAttribute('role'),
         }));
-      bridgeCloseMenus();
+      bridgeCloseMenus(assertActive);
       await bridgeSleep(120);
+      assertActive();
     }
     const headerButtons = [...document.querySelectorAll('button, [role="button"]')]
       .filter(node => usable(node) && !node.closest('[data-message-author-role], nav, aside'))
@@ -1426,12 +1855,25 @@
         inForm: Boolean(node.closest('form')),
         rect: (() => { const r = node.getBoundingClientRect(); return `${Math.round(r.left)},${Math.round(r.top)}`; })(),
       }));
+    const composerButtons = [...document.querySelectorAll('form button, form [role="button"], [data-testid*="composer"] button, [data-testid*="composer"] [role="button"]')]
+      .filter(usable)
+      .slice(0, 40)
+      .map(node => ({
+        text: label(node).slice(0, 80),
+        ariaLabel: node.getAttribute('aria-label'),
+        testId: node.getAttribute('data-testid'),
+        haspopup: node.getAttribute('aria-haspopup'),
+        expanded: node.getAttribute('aria-expanded'),
+        rect: (() => { const r = node.getBoundingClientRect(); return `${Math.round(r.left)},${Math.round(r.top)}`; })(),
+      }));
     let availableModels = [];
     const modelBtn = bridgeModelButton();
     if (modelBtn) {
       if (modelBtn.getAttribute('aria-expanded') !== 'true') {
+        assertActive();
         modelBtn.click();
         await bridgeSleep(280);
+        assertActive();
       }
       availableModels = [...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"]')]
         .filter(node => usable(node) && node.closest('[role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]'))
@@ -1440,18 +1882,35 @@
           testId: node.getAttribute('data-testid'),
           haspopup: node.getAttribute('aria-haspopup'),
         }));
-      bridgeCloseMenus();
+      bridgeCloseMenus(assertActive);
       await bridgeSleep(120);
+      assertActive();
     }
-    return { ...base, sliderInfo, availableEffortOptions, menuDump, headerButtons, availableModels };
+    return { ...base, sliderInfo, availableEffortOptions, menuDump, headerButtons, composerButtons, availableModels };
   }
-  function bridgeOpenUnifiedMenu() {
+  function bridgeOpenUnifiedMenu(assertActive = () => {}) {
+    assertActive();
     const control = reasoningControl() || bridgeModelButton();
     if (!control) return null;
     if (control.getAttribute('aria-expanded') !== 'true') {
+      assertActive();
       control.click();
     }
     return control;
+  }
+  async function bridgeWaitOpenUnifiedMenu(assertActive) {
+    let control = bridgeOpenUnifiedMenu(assertActive);
+    if (control) return control;
+    const deadline = Math.min(assertActive.deadline ?? Infinity, Date.now() + 4000);
+    while (Date.now() < deadline) {
+      await bridgeSleep(Math.min(150, Math.max(0, deadline - Date.now())));
+      assertActive();
+      if (Date.now() >= deadline) break;
+      // A null result performs no click. Once a real control exists, open it once.
+      control = bridgeOpenUnifiedMenu(assertActive);
+      if (control) return control;
+    }
+    return null;
   }
   function bridgeCurrentMenuStatusText() {
     const menu = [...document.querySelectorAll('[role="menu"]')].find(visible);
@@ -1459,13 +1918,15 @@
     const status = menu.querySelector('[role="status"]');
     return C.normalizeText(status?.innerText || '');
   }
-  async function bridgeSetEffort(targetRaw) {
+  async function bridgeSetEffort(targetRaw, assertActive = () => {}) {
+    assertActive();
     const matcher = bridgeEffortMatchers(targetRaw);
-    const control = bridgeOpenUnifiedMenu();
+    const control = await bridgeWaitOpenUnifiedMenu(assertActive);
     if (!control) {
       return { ok: false, requested: targetRaw, canonical: matcher.canonical, error: 'Reasoning effort control not found on current model/page' };
     }
     await bridgeSleep(260);
+    assertActive();
     let availableOptions = [];
     const row = [...document.querySelectorAll('[data-reasoning-slider="true"], [role="menuitem"][aria-label="强度"]')].find(usable);
     if (row) {
@@ -1479,6 +1940,7 @@
         ctrlText: label(reasoningControl() || row),
       });
       const step = async dir => {
+        assertActive();
         row.focus({ preventScroll: true });
         const key = dir > 0 ? 'ArrowRight' : 'ArrowLeft';
         const targetEl = slider || row;
@@ -1489,6 +1951,7 @@
           row.dispatchEvent(new KeyboardEvent('keyup', { key, code: key, bubbles: true }));
         }
         await bridgeSleep(150);
+        assertActive();
       };
       if (Number.isFinite(min) && Number.isFinite(max) && max > min && max - min <= 10) {
         // Walk left until val stops decreasing (handles locked/clamped notches safely)
@@ -1534,8 +1997,9 @@
         }
       }
       const finalStatus = bridgeCurrentMenuStatusText();
-      bridgeCloseMenus();
+      bridgeCloseMenus(assertActive);
       await bridgeSleep(180);
+      assertActive();
       const after = bridgeReasoningState();
       const afterIsPro = isProEffortText(after.label);
       const labelOk = matcher.canonical === 'pro' ? (afterIsPro || isProEffortText(finalStatus)) : !afterIsPro;
@@ -1561,11 +2025,14 @@
         bridgeMatchesEffort(matcher, node.getAttribute('data-value'), label(node))
       );
       if (picked) {
+        assertActive();
         picked.click();
         await bridgeSleep(220);
+        assertActive();
       }
-      bridgeCloseMenus();
+      bridgeCloseMenus(assertActive);
       await bridgeSleep(150);
+      assertActive();
     }
     const after = bridgeReasoningState();
     const afterIsPro = isProEffortText(after.label);
@@ -1582,69 +2049,126 @@
       ...(matched ? {} : { error: `Effort mismatch after switch: requested=${matcher.canonical}, actualLabel=${after.label || 'null'}` }),
     };
   }
-  async function bridgeSetModel(modelQuery) {
+  async function bridgeSetModel(modelQuery, assertActive = bridgeCommandGuard()) {
+    assertActive();
     const q = String(modelQuery || '').trim();
-    const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
-    const control = bridgeOpenUnifiedMenu();
-    if (!control) return { ok: false, error: 'Model/reasoning menu trigger not found' };
+    const normalizeModel = value => C.normalizeText(value).toLowerCase().replace(/\b(?:chatgpt|gpt)[\s_-]*(?=\d)/g, 'gpt-');
+    const requestedName = normalizeModel(q);
+    const versionQuery = requestedName.match(/^(?:gpt-)?(\d+(?:\.\d+)*)$/);
+    const requestedVersion = versionQuery?.[1] || null;
+    const familyQuery = Boolean(requestedVersion && !requestedVersion.includes('.'));
+    const modelText = node => C.normalizeText(node.innerText || node.getAttribute('aria-label') || node.textContent || '');
+    const isChecked = node => node.getAttribute('aria-checked') === 'true' || node.getAttribute('aria-selected') === 'true';
+    const matchesRequest = node => {
+      const name = normalizeModel(modelText(node));
+      if (!requestedVersion) return Boolean(requestedName) && name === requestedName;
+      const version = name.match(/^gpt-(\d+(?:\.\d+)*)(?:\b|$)/)?.[1];
+      return Boolean(version) && (familyQuery ? version.split('.')[0] === requestedVersion : version === requestedVersion);
+    };
+    const control = await bridgeWaitOpenUnifiedMenu(assertActive);
+    if (!control) return { ok: false, code: 'MODEL_MENU_UNAVAILABLE', requested: q, error: 'Model/reasoning menu trigger not found' };
     await bridgeSleep(260);
+    assertActive();
 
     const findRadios = () => [...document.querySelectorAll('[role="menu"] [role="menuitemradio"], [data-radix-popper-content-wrapper] [role="menuitemradio"], [role="listbox"] [role="option"]')];
-    let radios = findRadios();
-    // If model list is collapsed under "选择模型" / "Select model", click it to expand
-    if (!radios.some(usable)) {
+    const expandModels = async () => {
       const toggle = [...document.querySelectorAll('[role="menu"] [role="menuitem"], [data-radix-popper-content-wrapper] [role="menuitem"]')]
-        .find(n => usable(n) && /选择模型|Select model|更多模型|Legacy|Model/i.test([n.getAttribute('aria-label'), label(n)].join(' ')));
-      if (toggle) {
-        toggle.click();
-        await bridgeSleep(280);
-        radios = findRadios();
-      }
+        .find(node => usable(node) && /^(选择模型|Select model|更多模型|More models|Legacy(?: models)?|Model)$/i.test(C.normalizeText(node.getAttribute('aria-label') || label(node))));
+      if (!toggle) return false;
+      assertActive();
+      toggle.click();
+      await bridgeSleep(280);
+      assertActive();
+      return true;
+    };
+    let radios = findRadios();
+    let expanded = false;
+    if (!radios.some(usable)) {
+      expanded = await expandModels();
+      radios = findRadios();
     }
-    const availableModels = radios.map(n => ({
-      text: C.normalizeText(n.innerText || n.getAttribute('aria-label') || ''),
-      checked: n.getAttribute('aria-checked'),
-      visible: usable(n),
+    let matches = radios.filter(matchesRequest);
+    if (!expanded && (matches.length === 0 || !matches.some(usable))) {
+      await expandModels();
+      radios = findRadios();
+      matches = radios.filter(matchesRequest);
+    }
+    const availableModels = radios.map(node => ({
+      text: modelText(node),
+      checked: isChecked(node),
+      visible: visible(node),
+      disabled: node.matches(':disabled, [aria-disabled="true"]'),
     }));
-    const target = radios.find(n => {
-      const txt = C.normalizeText(n.innerText || n.getAttribute('aria-label') || '').toLowerCase();
-      return tokens.length > 0 && tokens.every(tok => txt.includes(tok));
-    });
+    // A family alias retains its single checked member; it never chooses a
+    // different version merely because that version is first or visible.
+    const checkedMatches = familyQuery ? matches.filter(isChecked) : [];
+    const target = checkedMatches.length === 1 ? checkedMatches[0] : matches.length === 1 ? matches[0] : null;
     if (!target) {
-      bridgeCloseMenus();
-      return { ok: false, requested: q, availableModels, error: `Model "${q}" not found in model menu` };
+      bridgeCloseMenus(assertActive);
+      const ambiguous = matches.length > 1;
+      return { ok: false, code: ambiguous ? 'MODEL_AMBIGUOUS' : 'MODEL_NOT_FOUND', requested: q, availableModels,
+        error: ambiguous ? 'Multiple models match "' + q + '"; specify the exact model' : 'Model "' + q + '" not found in model menu' };
     }
-    target.click();
-    await bridgeSleep(320);
+    if (!usable(target)) {
+      bridgeCloseMenus(assertActive);
+      return { ok: false, code: 'MODEL_UNAVAILABLE', requested: q, availableModels, error: 'Requested model is hidden or disabled in the current menu' };
+    }
+    const selectedName = normalizeModel(modelText(target));
+    const preservedCurrentModel = familyQuery && checkedMatches.length === 1;
+    if (!isChecked(target)) {
+      assertActive();
+      target.click();
+      await bridgeSleep(320);
+      assertActive();
+    }
 
-    // Re-open briefly to verify aria-checked on the selected model!
     let verifiedModel = null;
     let verifiedEffort = null;
-    const reopened = bridgeOpenUnifiedMenu();
+    const reopened = bridgeOpenUnifiedMenu(assertActive);
     if (reopened) {
       await bridgeSleep(260);
-      const checkRadios = findRadios();
-      if (!checkRadios.some(usable)) {
-        const toggle = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')]
-          .find(n => usable(n) && /选择模型|Select model|Model/i.test([n.getAttribute('aria-label'), label(n)].join(' ')));
-        if (toggle) { toggle.click(); await bridgeSleep(240); }
+      assertActive();
+      let checkRadios = findRadios();
+      if (!checkRadios.some(node => usable(node) && normalizeModel(modelText(node)) === selectedName)) {
+        await expandModels();
+        checkRadios = findRadios();
       }
-      const checkedNode = findRadios().find(n => n.getAttribute('aria-checked') === 'true');
-      verifiedModel = checkedNode ? C.normalizeText(checkedNode.innerText || '') : null;
+      const checkedNodes = checkRadios.filter(node => usable(node) && isChecked(node));
+      if (checkedNodes.length === 1) verifiedModel = modelText(checkedNodes[0]);
       verifiedEffort = bridgeCurrentMenuStatusText();
-      bridgeCloseMenus();
-      await bridgeSleep(280);
     }
+    bridgeCloseMenus(assertActive);
+    await bridgeSleep(180);
+    assertActive();
+    const matched = Boolean(verifiedModel && normalizeModel(verifiedModel) === selectedName);
+    const reasoningState = bridgeReasoningState();
     return {
-      ok: Boolean(verifiedModel && tokens.every(tok => verifiedModel.toLowerCase().includes(tok))),
+      ok: matched,
       requested: q,
       selectedModel: verifiedModel,
-      reasoningEffort: bridgeReasoningState().effort || bridgeReasoningState().label,
+      preservedCurrentModel,
+      reasoningEffort: reasoningState.effort || reasoningState.label,
       reasoningStatus: verifiedEffort,
       availableModels,
+      ...(matched ? {} : { code: 'MODEL_SELECTION_UNCONFIRMED', error: 'Selected model did not match the exact requested menu entry' }),
     };
   }
-  async function bridgeSend(params = {}) {
+  function bridgeUserBaseline() {
+    const nodes = turns('user');
+    return { nodes: new Set(nodes), ids: new Set(nodes.map(node => turnIdentity(node, false)).filter(Boolean)) };
+  }
+  function bridgeUserReceipt(text, baseline) {
+    const expected = C.normalizeText(text);
+    for (const node of turns('user').reverse()) {
+      const messageId = turnIdentity(node, false);
+      if (C.isDotConversationUrl(location.href) && (node.classList.contains('pending') || !messageId?.includes('~'))) continue;
+      if (!messageId || baseline.ids.has(messageId) || baseline.nodes.has(node)) continue;
+      if (turnText(node) === expected) return { messageId };
+    }
+    return null;
+  }
+  async function bridgeSend(params = {}, assertActive = bridgeCommandGuard(params)) {
+    assertActive();
     const { authRequired, challengeDetected } = bridgeAuthAndChallenge();
     if (authRequired) return { ok: false, code: 'AUTH_REQUIRED', error: 'ChatGPT login required' };
     if (challengeDetected) return { ok: false, code: 'CHALLENGE_DETECTED', error: 'Anti-bot / human verification detected' };
@@ -1656,8 +2180,8 @@
     const node = composer();
     if (!node) return { ok: false, code: 'NO_COMPOSER', error: 'ChatGPT composer textarea not found' };
 
-    const beforeUserCount = turns('user').length;
-    const beforePath = location.pathname;
+    const baseline = bridgeUserBaseline();
+    assertActive();
     if (!writeDraft(node, text)) {
       return { ok: false, code: 'DRAFT_WRITE_FAILED', error: 'Failed to populate composer text' };
     }
@@ -1665,6 +2189,7 @@
     await bridgeSleep(150);
     const verifyNode = composer();
     if (verifyNode && draft(verifyNode) !== expectedNormalized) {
+      assertActive();
       if (!writeDraft(verifyNode, text)) {
         return { ok: false, code: 'DRAFT_OVERWRITTEN', error: 'Composer text reverted before send' };
       }
@@ -1672,6 +2197,7 @@
     }
     let btn = null;
     for (let i = 0; i < 55; i++) {
+      assertActive();
       const currentNode = composer();
       if (i === 16 && currentNode) {
         try {
@@ -1684,26 +2210,22 @@
       await bridgeSleep(120);
     }
     if (!btn) return { ok: false, code: 'NO_SEND_BUTTON', error: 'Send button did not become enabled' };
+    assertActive();
     btn.click();
 
-    let confirmed = false;
+    let receipt = null;
     for (let i = 0; i < 65; i++) {
-      if (turns('user').length > beforeUserCount || generating() || (beforePath === '/' && C.isConversationUrl(location.href))) {
-        confirmed = true;
-        break;
-      }
-      if ((i === 18 || i === 40) && !generating() && draft()) {
-        const retryNode = composer();
-        const retryBtn = retryNode && sendButton(retryNode);
-        if (retryBtn) {
-          try { retryBtn.click(); } catch {}
-        }
-      }
-      await bridgeSleep(150);
+      receipt = bridgeUserReceipt(text, baseline);
+      if (receipt) break;
+      // An uncertain receipt never authorizes another click.
+      if (Date.now() >= assertActive.deadline) break;
+      await bridgeSleep(Math.min(150, Math.max(0, assertActive.deadline - Date.now())));
     }
+    const confirmed = Boolean(receipt);
     return {
       ok: confirmed,
       submitted: confirmed,
+      sentMessageId: receipt?.messageId || null,
       url: location.href,
       conversationId: C.conversationId(location.href),
       model: bridgeModelButton() ? label(bridgeModelButton()) : null,
@@ -1711,30 +2233,188 @@
       userTurns: turns('user').length,
       assistantTurns: turns('assistant').length,
       generating: generating(),
-      ...(confirmed ? {} : { error: 'Clicked send but submission not confirmed within 9s' }),
+      ...(confirmed ? {} : { code: 'SUBMISSION_UNCONFIRMED', error: 'Clicked send but submission was not confirmed; read the conversation before retrying' }),
+    };
+  }
+  async function bridgeSendDot(params = {}, assertActive = bridgeCommandGuard(params)) {
+    assertActive();
+    if (!C.isDotConversationUrl(location.href)) {
+      return { ok: false, code: 'NOT_DOT_PAGE', error: `Current tab is not a Dot URL: ${location.href}` };
+    }
+    const dotPageKey = C.pageKey(location.href), commandGuard = assertActive;
+    assertActive = () => {
+      commandGuard();
+      if (C.pageKey(location.href) !== dotPageKey) throw Object.assign(new Error('Dot thread changed before send'), { code: 'PAGE_CHANGED' });
+    };
+    assertActive.deadline = commandGuard.deadline;
+    const { authRequired, challengeDetected } = bridgeAuthAndChallenge();
+    if (authRequired) return { ok: false, code: 'AUTH_REQUIRED', error: 'ChatGPT login required' };
+    if (challengeDetected) return { ok: false, code: 'CHALLENGE_DETECTED', error: 'Anti-bot / human verification detected' };
+    if (generating()) return { ok: false, code: 'BUSY_GENERATING', error: 'Dot is still working' };
+    if (dotActivity() !== false) return { ok: false, code: 'DOT_STATE_UNCONFIRMED', error: 'Dot activity state is not ready' };
+    const text = String(params.text || '');
+    if (!text.trim()) return { ok: false, code: 'EMPTY_TEXT', error: 'Message text is empty' };
+
+    const node = composer();
+    if (!node) return { ok: false, code: 'NO_COMPOSER', error: 'Dot composer textbox not found' };
+    if (draft(node)) return { ok: false, code: 'DRAFT_NOT_EMPTY', error: 'Existing Dot draft was preserved' };
+
+    const beforeRows = dotMessageRows().map((a, i) => extractDotMessage(a, i));
+    const beforeIds = new Set(beforeRows.map(m => m.messageId));
+    const preLatestMessageId = beforeRows.at(-1)?.messageId || null;
+    const isSettledDotId = id => typeof id === 'string' && id.includes('~');
+
+    assertActive();
+    if (!writeDraft(node, text)) {
+      return { ok: false, code: 'DRAFT_WRITE_FAILED', error: 'Failed to populate Dot composer text' };
+    }
+    const expectedNormalized = C.normalizeText(text);
+    await bridgeSleep(150);
+    assertActive();
+    const verifyNode = composer();
+    if (!verifyNode || draft(verifyNode) !== expectedNormalized) return { ok: false, code: 'DRAFT_CHANGED', error: 'Dot draft changed before send; preserved without retrying' };
+
+    let btn = null;
+    for (let i = 0; i < 55; i++) {
+      assertActive();
+      const curNode = composer();
+      if (i === 16 && curNode) {
+        try {
+          curNode.focus();
+          curNode.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch {}
+      }
+      btn = curNode && sendButton(curNode);
+      if (btn) break;
+      await bridgeSleep(120);
+    }
+    if (!btn) return { ok: false, code: 'NO_SEND_BUTTON', error: 'Dot send button did not become enabled' };
+    assertActive();
+    if (draft() !== expectedNormalized) return { ok: false, code: 'DRAFT_CHANGED', error: 'Dot draft changed before send; preserved without retrying' };
+    if (generating() || dotActivity() !== false) return { ok: false, code: 'BUSY_GENERATING', error: 'Dot activity changed before send' };
+    btn.click();
+
+    const stripDotMarkdown = (s) => C.normalizeText(
+      String(s || '')
+        .replace(/```[a-zA-Z0-9_-]*\s*/g, ' ')
+        .replace(/`/g, '')
+        .replace(/^\s{0,3}(?:#{1,6}\s+|[-*+•]\s+|\d+[.)、]\s+|>)\s*/gm, '')
+        .replace(/\*\*|__|~~/g, '')
+        .replace(/\((https?:\/\/[^)]+)\)/g, ' $1 ')
+    );
+    const expectedStripped = stripDotMarkdown(text);
+    const dotUserMatches = (rendered) => {
+      const norm = C.normalizeText(rendered);
+      if (!norm) return false;
+      if (norm === expectedNormalized) return true;
+      const stripped = stripDotMarkdown(rendered);
+      if (stripped === expectedStripped) return true;
+      if (expectedStripped.length >= 24 && stripped.length >= 20) {
+        const headExp = expectedStripped.slice(0, 24);
+        const tailExp = expectedStripped.slice(-16);
+        if (stripped.startsWith(headExp) && (stripped.includes(tailExp) || stripped.length >= Math.floor(expectedStripped.length * 0.72))) return true;
+      }
+      return false;
+    };
+
+    let confirmed = false;
+    let sentMessageId = null;
+    let sentMessageIdSettled = false;
+    let optimisticMessageId = null;
+    for (let i = 0; i < 80; i++) {
+      if (C.pageKey(location.href) !== dotPageKey) break;
+      const curRows = dotMessageRows().map((a, idx) => extractDotMessage(a, idx));
+      const newUsers = curRows.filter(m => m.role === 'user' && !beforeIds.has(m.messageId) && dotUserMatches(m.text));
+      const settledUser = [...newUsers].reverse().find(m => isSettledDotId(m.messageId));
+      if (settledUser) {
+        confirmed = true;
+        sentMessageId = settledUser.messageId;
+        sentMessageIdSettled = true;
+        break;
+      }
+      const latestNewUser = newUsers.at(-1);
+      if (latestNewUser && !isSettledDotId(latestNewUser.messageId)) optimisticMessageId = latestNewUser.messageId;
+      // If composer already cleared and a new user row appeared with server activity, confirm once settled or on final pass.
+      if (Date.now() >= assertActive.deadline) break;
+      await bridgeSleep(Math.min(150, Math.max(0, assertActive.deadline - Date.now())));
+    }
+    const afterRows = dotMessageRows().map((a, idx) => extractDotMessage(a, idx));
+    if (!confirmed && C.pageKey(location.href) === dotPageKey) {
+      const fallbackNewUsers = afterRows.filter(m => m.role === 'user' && !beforeIds.has(m.messageId));
+      const fallbackMatched = [...fallbackNewUsers].reverse().find(m => dotUserMatches(m.text))
+        || (draft().length === 0 ? fallbackNewUsers.at(-1) : null);
+      if (fallbackMatched) {
+        confirmed = true;
+        sentMessageId = fallbackMatched.messageId;
+        sentMessageIdSettled = isSettledDotId(fallbackMatched.messageId);
+      }
+    }
+    return {
+      ok: confirmed,
+      submitted: confirmed,
+      isDot: true,
+      dot: C.dotIds(location.href),
+      url: location.href,
+      preLatestMessageId,
+      sentMessageId,
+      sentMessageIdSettled,
+      ...(optimisticMessageId && optimisticMessageId !== sentMessageId ? { optimisticMessageId } : {}),
+      latestMessageId: afterRows.at(-1)?.messageId || null,
+      userTurns: afterRows.filter(m => m.role === 'user').length,
+      assistantTurns: afterRows.filter(m => m.role === 'assistant').length,
+      draftLength: draft().length,
+      ...(confirmed ? {} : { code: 'SUBMISSION_UNCONFIRMED', error: 'Clicked Dot send but no new user message was confirmed; read the conversation before retrying' }),
     };
   }
   async function handleBridgeCommand(cmd, params = {}) {
-    if (cmd === 'inspect') return await bridgeInspect(params);
-    if (cmd === 'get_mode') return bridgePageModeState();
-    if (cmd === 'ensure_chat_mode') return await bridgeEnsureChatMode();
-    if (cmd === 'read') return bridgeReadMessages(params.last ?? 3);
-    if (cmd === 'set_effort') return await bridgeSetEffort(params.effort);
-    if (cmd === 'set_model') return await bridgeSetModel(params.model);
-    if (cmd === 'send') return await bridgeSend(params);
     if (cmd === 'stop') {
+      bridgeCommandGuard(params)();
+      bridgeCommandEpoch++;
+    }
+    const assertActive = bridgeCommandGuard(params);
+    // Reads remain available while an earlier mutation is waiting for its receipt.
+    if (!['read', 'get_mode'].includes(cmd)) assertActive();
+    if (cmd === 'inspect') return await bridgeInspect(params, assertActive);
+    if (cmd === 'get_mode') return bridgePageModeState();
+    if (cmd === 'ensure_chat_mode') return await bridgeEnsureChatMode(params, assertActive);
+    if (cmd === 'ensure_work_mode') return await bridgeEnsureWorkMode(assertActive);
+    if (cmd === 'read') return bridgeReadMessages({ last: params.last ?? (params.sinceMessageId ? 50 : 3), sinceMessageId: params.sinceMessageId || null });
+    if (cmd === 'set_effort') return await bridgeSetEffort(params.effort, assertActive);
+    if (cmd === 'set_model') return await bridgeSetModel(params.model, assertActive);
+    if (cmd === 'send') return await bridgeSend(params, assertActive);
+    if (cmd === 'send_dot') return await bridgeSendDot(params, assertActive);
+    if (cmd === 'stop') {
+      const stopPageKey = C.pageKey(location.href), isDot = C.isDotConversationUrl(location.href);
+      const settled = () => C.pageKey(location.href) === stopPageKey && !generating() && (!isDot || dotActivity() === false);
       const btn = stopButton();
-      if (btn) { btn.click(); return { ok: true, stopped: true }; }
-      return { ok: true, stopped: false };
+      if (!btn) {
+        if (settled()) return { ok: true, stopped: false, generating: false };
+        return { ok: false, stopped: false, generating: true, code: 'STOP_CONTROL_UNAVAILABLE',
+          error: 'The conversation is active or unconfirmed, but no usable stop control is available' };
+      }
+      assertActive();
+      btn.click();
+      const deadline = Math.min(assertActive.deadline, Date.now() + 6000);
+      while (alive() && Date.now() < deadline) {
+        if (settled()) return { ok: true, stopped: true, generating: false };
+        await bridgeSleep(Math.min(150, Math.max(0, deadline - Date.now())));
+      }
+      if (alive() && settled()) return { ok: true, stopped: true, generating: false };
+      return { ok: false, stopped: false, generating: true, code: 'STOP_UNCONFIRMED',
+        error: 'Clicked stop, but the conversation did not confirm that generation ended' };
     }
     if (cmd === 'retry') {
       if (conversationLoadFailed() && !draft()) {
-        setTimeout(() => location.reload(), 50);
+        assertActive();
+        setTimeout(() => {
+          if (alive() && Date.now() < assertActive.deadline) location.reload();
+        }, 50);
         return { ok: true, retried: true, method: 'reload' };
       }
       const btn = findAction('retry');
       if (btn) {
         const lbl = label(btn);
+        assertActive();
         btn.click();
         return { ok: true, retried: true, method: 'button', label: lbl };
       }
@@ -1745,10 +2425,10 @@
       const node = composer();
       const cur = node ? draft(node) : '';
       if (!cur) return { ok: false, code: 'NO_DRAFT', error: 'Composer draft is empty' };
-      const beforeUserCount = turns('user').length;
-      const beforePath = location.pathname;
+      const baseline = bridgeUserBaseline();
       let btn = null;
       for (let i = 0; i < 45; i++) {
+        assertActive();
         const n = composer();
         if (i === 12 && n) {
           try {
@@ -1761,23 +2441,18 @@
         await bridgeSleep(120);
       }
       if (!btn) return { ok: false, code: 'NO_SEND_BUTTON', error: 'Send button not enabled' };
+      assertActive();
       btn.click();
-      let confirmed = false;
+      let receipt = null;
       for (let i = 0; i < 65; i++) {
-        if (turns('user').length > beforeUserCount || generating() || !draft() || (beforePath === '/' && C.isConversationUrl(location.href))) {
-          confirmed = true;
-          break;
-        }
-        if ((i === 18 || i === 40) && !generating() && draft()) {
-          const rn = composer();
-          const rb = rn && sendButton(rn);
-          if (rb) {
-            try { rb.click(); } catch {}
-          }
-        }
-        await bridgeSleep(150);
+        receipt = bridgeUserReceipt(cur, baseline);
+        if (receipt) break;
+        if (Date.now() >= assertActive.deadline) break;
+        await bridgeSleep(Math.min(150, Math.max(0, assertActive.deadline - Date.now())));
       }
-      return { ok: confirmed, submitted: confirmed, generating: generating(), url: location.href, draftRemaining: draft().length };
+      const confirmed = Boolean(receipt);
+      return { ok: confirmed, submitted: confirmed, sentMessageId: receipt?.messageId || null, generating: generating(), url: location.href, draftRemaining: draft().length,
+        ...(confirmed ? {} : { code: 'SUBMISSION_UNCONFIRMED', error: 'Clicked send but submission was not confirmed; read the conversation before retrying' }) };
     }
     throw new Error(`Unknown bridge DOM command: ${cmd}`);
   }
@@ -1786,7 +2461,21 @@
     if (!alive()) return;
     if (message?.type === 'AIH_BRIDGE_PING') { respond({ ok: true, version: C.VERSION, url: location.href }); return; }
     if (message?.type === 'AIH_BRIDGE_CMD') {
-      void handleBridgeCommand(message.cmd, message.params || {}).then(respond, error => respond({ ok: false, error: error?.message || String(error) }));
+      const sending = ['send', 'send_dot', 'send_draft'].includes(message.cmd);
+      if (sending && (busy || resuming)) {
+        respond({ ok: false, code: 'BRIDGE_BUSY', error: '当前页面正在处理自动操作，请先读取状态' });
+        return true;
+      }
+      if (sending) busy = true;
+      void handleBridgeCommand(message.cmd, message.params || {}).then(respond, error => respond({ ok: false, code: error?.code || 'CHATGPT_ACTION_FAILED', error: error?.message || String(error) })).finally(() => {
+        if (!sending) return;
+        busy = false;
+        if (forceQueued) {
+          const manual = manualQueued;
+          forceQueued = false; manualQueued = false;
+          void check(true, manual);
+        }
+      });
       return true;
     }
     if (message?.type === 'AIH_PAGE_STATUS') {
@@ -1823,7 +2512,7 @@
   }
   function dispose() {
     document.removeEventListener('beforeinput', markUserEdit, true);
-    clearInterval(timer); clearTimeout(pendingTimer); clearTimeout(receiptTimer); observer?.disconnect();
+    clearInterval(timer); clearInterval(allowPollTimer); clearTimeout(pendingTimer); clearTimeout(receiptTimer); clearTimeout(autoAllowTimer); observer?.disconnect();
     window.removeEventListener('popstate', historyChanged);
     window.removeEventListener('hashchange', historyChanged);
     window.removeEventListener('pageshow', historyChanged);
@@ -1852,6 +2541,10 @@
   observer = new MutationObserver(() => {
     if (!alive()) return;
     queueReceipt();
+    if (config.features.allow && executionAllowed()) {
+      clearTimeout(autoAllowTimer);
+      autoAllowTimer = setTimeout(() => { tryAutoAllow(); }, 200);
+    }
     if ((enabled || targetManualEpoch() !== null) && config.heartbeatSeconds === 0) { clearTimeout(pendingTimer); pendingTimer = setTimeout(() => { void check(); }, 80); }
   });
   observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'aria-label', 'contenteditable'] });

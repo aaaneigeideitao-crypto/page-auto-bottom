@@ -1,12 +1,59 @@
 {
   "manifest_version": 3,
   "name": "AI 辅助",
-  "version": "2.0.25.15",
-  "description": "仅用于 ChatGPT 对话：按窗口启停、可调心跳、异常恢复、完整上下文接续、本地全局调度桥接。",
-  "permissions": ["storage", "unlimitedStorage", "alarms", "tabs", "scripting"],
-  "host_permissions": ["https://chatgpt.com/*", "http://127.0.0.1/*"],
-  "background": {"service_worker": "background.js"},
-  "action": {"default_popup": "popup.html", "default_title": "AI 辅助", "default_icon": {"16":"icon16.png","48":"icon48.png","128":"icon128.png"}},
-  "content_scripts": [{"matches":["https://chatgpt.com/*"],"js":["core.js","content.js"],"run_at":"document_idle","all_frames":false}],
-  "icons": {"16":"icon16.png","48":"icon48.png","128":"icon128.png"}
+  "version": "2.0.73",
+  "description": "ChatGPT 与 Gemini 网页辅助：本地派发、停止、模型及对话/任务模式切换、消息读取，保留自动允许与续发。",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "alarms",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://gemini.google.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI 辅助",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "core.js",
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "core.js",
+        "gemini.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
 }
