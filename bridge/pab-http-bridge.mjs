@@ -172,7 +172,12 @@ async function pabReq(method, pathname, body, reqTimeoutMs = 65_000, request) {
   }
   return data
 }
-async function pabCmd(action, params = {}, timeoutMs = 45_000, request) {
+const IDEMPOTENT_PAB_ACTIONS = new Set([
+  'read_messages', 'dot_poll', 'list_tabs', 'get_sessions',
+  'set_model', 'set_mode', 'set_reasoning_effort', 'ensure_work_mode',
+])
+
+async function pabCmdOnce(action, params = {}, timeoutMs = 45_000, request) {
   const remainingMs = requestRemainingMs(request)
   const commandTimeoutMs = Math.min(timeoutMs, remainingMs - 1000)
   // The inner HTTP bridge clamps command timeouts to at least 2s.
@@ -198,6 +203,20 @@ async function pabCmd(action, params = {}, timeoutMs = 45_000, request) {
     throw error
   }
   return result
+}
+
+async function pabCmd(action, params = {}, timeoutMs = 45_000, request) {
+  try {
+    return await pabCmdOnce(action, params, timeoutMs, request)
+  } catch (error) {
+    if (IDEMPOTENT_PAB_ACTIONS.has(action) && isTransientTabChannelError(error) && requestRemainingMs(request) > 6000) {
+      console.warn(`[pab-http-bridge] pabCmd(${action}) transient channel error, retrying in 1200ms: ${error?.message || error}`)
+      await sleep(1200)
+      checkRequest(request)
+      return await pabCmdOnce(action, params, timeoutMs, request)
+    }
+    throw error
+  }
 }
 
 function pabThrottledCmd(action, params = {}, timeoutMs = 45_000, request) {
@@ -484,6 +503,15 @@ async function prepareSnapshotForAction(params, request, initialSnapshot) {
 
 const STALE_AWAITING_MS = 3 * 60_000
 const STALE_STALLED_MS = 10 * 60_000
+const NEWBORN_TAB_GRACE_MS = 3 * 60_000
+const tabBirthAt = new Map()
+const openingTabIds = new Set()
+
+function touchTabBirth(tabId, ts = Date.now()) {
+  if (Number.isInteger(tabId) && !tabBirthAt.has(tabId)) {
+    tabBirthAt.set(tabId, ts)
+  }
+}
 
 function getSessionRecordByTabId(tabId) {
   for (const rec of sessions.values()) {
@@ -495,13 +523,16 @@ function getSessionRecordByTabId(tabId) {
 function getManagedTabLastActivity(tabId, sess, rec) {
   const sAct = Number(sess?.lastActivityAt || 0)
   const rAct = Number(rec?.lastActivityAt || rec?.sentAt || rec?.createdAt || 0)
-  return Math.max(sAct, rAct)
+  const bAct = Number(tabBirthAt.get(tabId) || 0)
+  return Math.max(sAct, rAct, bAct)
 }
 
 function isManagedTabProtected(tabId, sess, rec, now) {
+  if (openingTabIds.has(tabId)) return true
   const st = sess?.state
   if (st === 'generating' || st === 'sending') return true
   const lastAct = getManagedTabLastActivity(tabId, sess, rec)
+  if (lastAct > 0 && now - lastAct < NEWBORN_TAB_GRACE_MS) return true
   if (st === 'stalled' && (lastAct <= 0 || now - lastAct < STALE_STALLED_MS)) return true
   if (rec && rec.awaitingReply && !rec.released && !rec.replyDone) {
     // Only protect awaitingReply when it is recent; abandoned/failed sends with idle browser state are reclaimable.
@@ -512,10 +543,12 @@ function isManagedTabProtected(tabId, sess, rec, now) {
 }
 
 function adoptOrphanAiTabs(tabs) {
+  const now = Date.now()
   for (const t of tabs) {
     const u = t.url || t.pendingUrl || ''
     if (!u.includes('aih-anchor') && !isDotUrl(u) && !isGeminiAgentUrl(u) && Number.isInteger(t.tabId)) {
       if (!createdTabIds.has(t.tabId)) createdTabIds.add(t.tabId)
+      touchTabBirth(t.tabId, now)
     }
   }
 }
@@ -613,6 +646,13 @@ function isTransientTabChannelError(error) {
   return /message channel closed|Receiving end does not exist|Could not establish connection|Extension context invalidated|back\/forward cache/i.test(msg)
 }
 
+function isRetryableOpenTabError(error) {
+  if (isTransientTabChannelError(error)) return true
+  const msg = String(error?.message || error || '')
+  const code = String(error?.code || '')
+  return /Tab composer did not become ready|Tab \d+ was closed|No tab with id|CONVERSATION_LOAD_FAILED|TAB_NOT_READY|BROWSER_TAB_NOT_READY/i.test(`${code} ${msg}`)
+}
+
 async function openSessionTab(spec, request, opts = {}) {
   let lastErr = null
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -620,9 +660,9 @@ async function openSessionTab(spec, request, opts = {}) {
       return await openSessionTabOnce(spec, request, opts)
     } catch (error) {
       lastErr = error
-      if (attempt < 2 && isTransientTabChannelError(error)) {
-        console.warn(`[pab-http-bridge] openSessionTab transient channel error on attempt ${attempt}, retrying in 1500ms: ${error?.message || error}`)
-        await sleep(1500)
+      if (attempt < 2 && isRetryableOpenTabError(error) && requestRemainingMs(request) > 15_000) {
+        console.warn(`[pab-http-bridge] openSessionTab retryable error on attempt ${attempt}, retrying in 2000ms: ${error?.message || error}`)
+        await sleep(2000)
         checkRequest(request)
         continue
       }
@@ -655,6 +695,8 @@ async function openSessionTabOnce(spec, request, opts = {}) {
   const tabId = opened?.tabId ?? opened?.id
   if (!Number.isInteger(tabId)) throw codedError('BROWSER_TAB_INIT_FAILED', 'Browser did not return a created tab ID')
   createdTabIds.add(tabId)
+  touchTabBirth(tabId)
+  openingTabIds.add(tabId)
   try {
     checkRequest(request)
     const initialSnapshot = opened.state?.composerReady ? opened.state : await waitForTabSnapshot(tabId, request)
@@ -664,7 +706,10 @@ async function openSessionTabOnce(spec, request, opts = {}) {
     return { tabId, snapshot, modeApplied: opened.modeResult?.ok === true }
   } catch (error) {
     await cleanupCreatedFailure(tabId, error, request)
+    tabBirthAt.delete(tabId)
     throw error
+  } finally {
+    openingTabIds.delete(tabId)
   }
 }
 
@@ -1210,8 +1255,10 @@ const server = http.createServer(async (req, res) => {
       }
       const opened = await openSessionTab(spec, request)
       const winId = 'tab:' + String(opened.tabId)
+      const nowTs = Date.now()
       const rec = {
         isDot: false, isChatgpt: spec.isChatgpt, sessionUrl: spec.sessionUrl, tabId: opened.tabId, windowId: winId, conversationId: String(opened.tabId),
+        createdAt: nowTs, lastActivityAt: nowTs,
         modelSelectorAvailable: true, pageMode: spec.pageMode, effort: spec.effort, model: spec.model,
         appliedSpec: { pageMode: opened.modeApplied ? spec.pageMode : undefined, model: undefined, effort: undefined },
       }
