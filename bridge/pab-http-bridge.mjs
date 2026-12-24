@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { AsyncLocalStorage } from 'node:async_hooks'
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -78,11 +79,19 @@ function randomGapMs() {
 
 const actionChains = new Map()
 const actionFinishedAt = new Map()
+const uiMutexStorage = new AsyncLocalStorage()
 let pendingActions = 0
 let totalThrottledActions = 0
 
-function runThrottledAction(label, fn, request, queueKey = 'browser-global') {
+function runThrottledAction(label, fn, request, _queueKey = 'browser-global') {
   checkRequest(request)
+  // Re-entrant nested interactive call inside an already-acquired global Chrome UI lock
+  if (uiMutexStorage.getStore() === true) {
+    return Promise.resolve().then(() => fn())
+  }
+  // Serialize ALL interactive browser UI operations (open/init/mention/send) on this host
+  // through a single mutex with 3-5s gap so controller & worker windows never steal focus mid-typing.
+  const queueKey = 'browser-global'
   pendingActions += 1
   let started = false
   const run = async () => {
@@ -99,9 +108,9 @@ function runThrottledAction(label, fn, request, queueKey = 'browser-global') {
     checkRequest(request)
     started = true
     totalThrottledActions += 1
-    console.log(`[throttle] #${totalThrottledActions} queue=${queueKey} action=${label} waited=${waited}ms gap=${gap}ms pending=${Math.max(0, pendingActions - 1)}`)
+    console.log(`[throttle] #${totalThrottledActions} queue=${queueKey} action=${label} origin=${_queueKey} waited=${waited}ms gap=${gap}ms pending=${Math.max(0, pendingActions - 1)}`)
     try {
-      return await fn()
+      return await uiMutexStorage.run(true, () => fn())
     } finally {
       actionFinishedAt.set(queueKey, Date.now())
     }
