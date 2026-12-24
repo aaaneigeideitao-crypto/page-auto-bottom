@@ -394,6 +394,91 @@
       }
     });
   }
+  const dotOptionClickedAt = new WeakMap();
+  let lastDotOptionHash = '', lastDotOptionAt = 0;
+  const DOT_OPT_STRIP_NEG_RE = /(?:不|非|绝不|勿|不要|禁止|免|无需|暂不|不会)\s*(?:部署|发布|推送|上线|改动|修改|触碰|写入|操作|影响|跳过|绕过|覆盖|删除|回滚)\s*(?:到\s*)?(?:生产|线上|正式环境|生产环境|生产库|门禁|检查|校验|业务规则|主机|数据)?/g;
+  const DOT_OPT_STRIP_NEG_EN_RE = /(?:without|no|not|never|don['’]?t)\s+(?:deploy(?:ing)?\s+(?:to\s+)?prod(?:uction)?|touch(?:ing)?\s+prod(?:uction)?|skip(?:ping)?\s+(?:gates?|checks?|ci|tests?))/gi;
+  const DOT_OPT_HIGH_RISK_RE = /(?:部署到?生产|发布到?生产|上线生产|生产环境|生产库|生产数据|production\s+(?:deploy|db|database|release)|prod\s+deploy|跳过门禁|跳过检查|绕过门禁|绕过检查|skip\s+(?:gate|check|ci|test)|强制覆盖|force[\s-]?push|reset\s+--hard|删库|drop\s+(?:table|database)|truncate\s+table|rm\s+-rf|不可逆删除|清空数据|架构重构|推翻架构)/i;
+  const DOT_OPT_DEFER_RE = /^(?:先只读|仅只读|暂不|先不|停止|取消|中止|放弃|跳过本次|仅准备.*暂不|不改|不执行|read[- ]?only|cancel|abort|stop|defer|skip)/i;
+  function stripDotNegations(text) {
+    return String(text || '').replace(DOT_OPT_STRIP_NEG_RE, '').replace(DOT_OPT_STRIP_NEG_EN_RE, '');
+  }
+  function findDotOptionGroup(row) {
+    if (!row || row.classList.contains('self') || row.classList.contains('pending')) return null;
+    const allBtns = [...row.querySelectorAll('button, [role="button"]')]
+      .filter(b => visible(b) && !b.closest('pre, code, nav, form'));
+    if (allBtns.length < 2) return null;
+    const groups = new Map();
+    for (const btn of allBtns) {
+      const p1 = btn.parentElement;
+      const p2 = p1?.parentElement;
+      for (const anc of [p1, p2]) {
+        if (!anc || anc === row) continue;
+        if (!groups.has(anc)) groups.set(anc, []);
+        groups.get(anc).push(btn);
+      }
+    }
+    for (const btns of groups.values()) {
+      if (btns.length < 2 || btns.length > 5) continue;
+      // Already answered if any sibling is disabled, checked, pressed, or displays a checkmark
+      const alreadyAnswered = btns.some(b =>
+        !usable(b) ||
+        b.getAttribute('aria-pressed') === 'true' ||
+        b.getAttribute('aria-checked') === 'true' ||
+        b.getAttribute('data-selected') === 'true' ||
+        b.getAttribute('data-checked') === 'true' ||
+        /[✓✔]/.test(b.innerText || '')
+      );
+      if (alreadyAnswered) continue;
+      const texts = btns.map(b => C.normalizeText(b.innerText || b.getAttribute('aria-label') || ''));
+      if (texts.some(t => t.length < 4 || t.length > 220)) continue;
+      const sequentialTail = texts.every((t, i) => new RegExp(`[^\\d]${i + 1}$`).test(t));
+      const sequentialHead = texts.every((t, i) => new RegExp(`^${i + 1}[.、)\\s]`).test(t));
+      if (sequentialTail || sequentialHead) {
+        return btns.map((btn, i) => ({
+          btn,
+          index: i,
+          text: texts[i].replace(new RegExp(`\\s*${i + 1}$`), '').replace(new RegExp(`^${i + 1}[.、)\\s]+`), '').trim(),
+        }));
+      }
+    }
+    return null;
+  }
+  function tryAutoDotOption() {
+    if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return false;
+    if (!C.isDotUrl(location.href)) return false;
+    if (permissionBlocked() || dotActivity() === true) return false;
+    const rows = dotMessageRows();
+    if (!rows.length) return false;
+    const lastRow = rows.at(-1);
+    if (!lastRow || lastRow.classList.contains('self') || lastRow.classList.contains('pending')) return false;
+    const options = findDotOptionGroup(lastRow);
+    if (!options) return false;
+    const now = Date.now();
+    const prevRowAt = dotOptionClickedAt.get(lastRow) || 0;
+    if (now - prevRowAt < 15000) return false;
+    const cardText = turnText(lastRow) || C.normalizeText(lastRow.innerText || '');
+    const cardHash = C.hash(cardText + '|' + options.map(o => o.text).join('|'));
+    if (cardHash === lastDotOptionHash && now - lastDotOptionAt < 15000) return false;
+    const cardClean = stripDotNegations(cardText);
+    if (DOT_OPT_HIGH_RISK_RE.test(cardClean)) {
+      status('waiting-user-decision', '检测到高风险确认选项，等待手动选择');
+      return false;
+    }
+    const safeOptions = options.filter(o => !DOT_OPT_HIGH_RISK_RE.test(stripDotNegations(o.text)));
+    const picked = safeOptions.find(o => !DOT_OPT_DEFER_RE.test(o.text)) || null;
+    if (!picked) {
+      status('waiting-user-decision', '无安全自动推进选项，等待手动选择');
+      return false;
+    }
+    dotOptionClickedAt.set(lastRow, now);
+    lastDotOptionHash = cardHash;
+    lastDotOptionAt = now;
+    try { picked.btn.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+    picked.btn.click();
+    status('allowed', '已自动选择选项 ' + (picked.index + 1) + '：' + picked.text.slice(0, 32));
+    return true;
+  }
   function tryAutoAllow() {
     if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return false;
     if (!C.isHelperConversationUrl(location.href) && !C.isDotUrl(location.href)) return false;
@@ -1064,7 +1149,7 @@
     clearInterval(allowPollTimer);
     allowPollTimer = null;
     if (config.features.allow && executionAllowed()) {
-      allowPollTimer = setInterval(() => { tryAutoAllow(); tryAutoReviewRun(); }, 1500);
+      allowPollTimer = setInterval(() => { tryAutoAllow(); tryAutoReviewRun(); tryAutoDotOption(); }, 1500);
     }
     if (!enabled && targetManualEpoch() === null) return;
     timer = setInterval(() => { void check(); }, config.heartbeatSeconds === 0 ? 1000 : Math.max(250, Math.min(config.heartbeatSeconds * 1000, 1000)));
@@ -2601,7 +2686,7 @@
     queueReceipt();
     if (config.features.allow && executionAllowed()) {
       clearTimeout(autoAllowTimer);
-      autoAllowTimer = setTimeout(() => { tryAutoAllow(); tryAutoReviewRun(); }, 200);
+      autoAllowTimer = setTimeout(() => { tryAutoAllow(); tryAutoReviewRun(); tryAutoDotOption(); }, 200);
     }
     if ((enabled || targetManualEpoch() !== null) && config.heartbeatSeconds === 0) { clearTimeout(pendingTimer); pendingTimer = setTimeout(() => { void check(); }, 80); }
   });
