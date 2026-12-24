@@ -126,20 +126,26 @@ function isExtensionOnline() {
 
 function dispatchToExtension(action, params = {}, timeoutMs = 60_000) {
   const effectiveTimeout = Math.max(2_000, Math.min(600_000, Number(timeoutMs) || 60_000));
+  if (params.deadline != null && (!Number.isFinite(params.deadline) || params.deadline <= 0)) {
+    throw new Error('INVALID_DEADLINE: deadline must be an absolute timestamp');
+  }
   return new Promise((resolve, reject) => {
     if (!isExtensionOnline()) {
       reject(new Error('Chrome extension is not connected to bridge. Please reload "AI 辅助" in chrome://extensions/.'));
       return;
     }
     const id = crypto.randomUUID();
+    const enqueuedAt = Date.now();
+    // The extension must stop before the HTTP waiter expires, including queue time.
+    const deadline = Math.min(params.deadline ?? Infinity, enqueuedAt + effectiveTimeout - Math.min(1000, Math.floor(effectiveTimeout / 10)));
     const timer = setTimeout(() => {
       inflight.delete(id);
       const idx = queuedCommands.findIndex(c => c.id === id);
       if (idx >= 0) queuedCommands.splice(idx, 1);
       reject(new Error(`Bridge command "${action}" timed out after ${effectiveTimeout}ms`));
     }, effectiveTimeout);
-    inflight.set(id, { resolve, reject, timer, action, startedAt: Date.now() });
-    queuedCommands.push({ id, action, params, enqueuedAt: Date.now() });
+    inflight.set(id, { resolve, reject, timer, action, startedAt: enqueuedAt });
+    queuedCommands.push({ id, action, params: { ...params, deadline }, enqueuedAt });
     flushPoller();
   });
 }

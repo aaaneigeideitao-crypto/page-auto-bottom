@@ -92,10 +92,31 @@
     }
     const marked = [...document.querySelectorAll(`[data-message-author-role="${role}"]`)].filter(messageVisible);
     if (marked.length) return marked;
+    if (role === 'user') {
+      const bubbles = [...document.querySelectorAll('[data-user-message-bubble="true"], [data-conversation-role="user"]')]
+        .map(node => node.matches('h4, [role="heading"]') ? (node.closest('[data-transcript-key], [data-turn-key]') || node.parentElement) : node)
+        .filter(messageVisible);
+      if (bubbles.length) {
+        const dedup = [...new Set(bubbles)];
+        return dedup.filter(n => !dedup.some(o => o !== n && o.contains(n)));
+      }
+      // Virtualized thread fallback: long prompts may be scrolled/virtualized out of DOM while [data-turn-key] is live
+      const virtualTurns = [...document.querySelectorAll('[data-turn-key]')]
+        .filter(node => node.querySelector('[data-talvt-turn-state]') && messageVisible(node));
+      if (virtualTurns.length) return virtualTurns;
+    } else if (role === 'assistant') {
+      const respNodes = [...document.querySelectorAll('[data-chatgpt-assistant-response], [data-local-conversation-final-assistant="true"]')]
+        .filter(messageVisible);
+      if (respNodes.length) {
+        const dedup = [...new Set(respNodes)];
+        // Prefer inner [data-chatgpt-assistant-response] when wrapped inside [data-local-conversation-final-assistant]
+        return dedup.filter(n => !dedup.some(o => o !== n && n.contains(o)));
+      }
+    }
     const pattern = role === 'user' ? /^(你说|您说|You said)\s*[:：]/i : /^(ChatGPT\s*说|ChatGPT said|ChatGPT says)\s*[:：]/i;
     const nodes = [...document.querySelectorAll('h4, [role="heading"][aria-level="4"]')]
       .filter(heading => pattern.test(heading.textContent.trim()))
-      .map(heading => heading.closest('[data-testid^="conversation-turn-"], article') || heading.parentElement)
+      .map(heading => heading.closest('[data-chatgpt-assistant-response], [data-local-conversation-final-assistant="true"], [data-testid^="conversation-turn-"], article') || heading.parentElement)
       .filter(messageVisible);
     return [...new Set(nodes)];
   }
@@ -355,6 +376,24 @@
     }
     return pool.at(-1) || null;
   }
+  let reviewRunInFlight = false, lastReviewRunCheckAt = 0;
+  function tryAutoReviewRun() {
+    if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return;
+    if (!C.isHelperConversationUrl(location.href) && !C.isDotUrl(location.href)) return;
+    if (reviewRunInFlight) return;
+    const now = Date.now();
+    if (now - lastReviewRunCheckAt < 2000) return;
+    if (!document.querySelector('iframe')) return;
+    lastReviewRunCheckAt = now;
+    reviewRunInFlight = true;
+    chrome.runtime.sendMessage({ type: 'AIH_CLICK_REVIEW_RUN' }, res => {
+      reviewRunInFlight = false;
+      void chrome.runtime.lastError;
+      if (res?.clicked) {
+        status('allowed', '已自动点击审核确认：' + (res.label || 'Run'));
+      }
+    });
+  }
   function tryAutoAllow() {
     if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return false;
     if (!C.isHelperConversationUrl(location.href) && !C.isDotUrl(location.href)) return false;
@@ -428,7 +467,7 @@
     const sourceUrl = location.origin + location.pathname;
     const turn = turns('assistant').at(-1);
     if (!turn || !C.conversationId(sourceUrl) || generating()) throw new Error('等待最后一轮回复加载完成');
-    const parts = [...turn.querySelectorAll('.markdown, [data-message-content]')].filter(node => messageVisible(node));
+    const parts = [...turn.querySelectorAll('.markdown, [data-message-content], [data-dil-response], [data-markdown-text-style="assistant-message"]')].filter(node => messageVisible(node));
     const nodes = parts.length ? parts.filter(node => !parts.some(parent => parent !== node && parent.contains(node))) : [turn];
     const holder = document.createElement('div');
     holder.style.cssText = 'position:fixed;left:-100000px;top:0;pointer-events:none';
@@ -1025,7 +1064,7 @@
     clearInterval(allowPollTimer);
     allowPollTimer = null;
     if (config.features.allow && executionAllowed()) {
-      allowPollTimer = setInterval(() => { tryAutoAllow(); }, 1500);
+      allowPollTimer = setInterval(() => { tryAutoAllow(); tryAutoReviewRun(); }, 1500);
     }
     if (!enabled && targetManualEpoch() === null) return;
     timer = setInterval(() => { void check(); }, config.heartbeatSeconds === 0 ? 1000 : Math.max(250, Math.min(config.heartbeatSeconds * 1000, 1000)));
@@ -2155,7 +2194,13 @@
   }
   function bridgeUserBaseline() {
     const nodes = turns('user');
-    return { nodes: new Set(nodes), ids: new Set(nodes.map(node => turnIdentity(node, false)).filter(Boolean)) };
+    const turnKeys = new Set([...document.querySelectorAll('[data-turn-key]')].map(n => n.getAttribute('data-turn-key')).filter(Boolean));
+    return {
+      nodes: new Set(nodes),
+      ids: new Set(nodes.map(node => turnIdentity(node, false)).filter(Boolean)),
+      turnKeys,
+      url: location.href,
+    };
   }
   function bridgeUserReceipt(text, baseline) {
     const expected = C.normalizeText(text);
@@ -2164,6 +2209,19 @@
       if (C.isDotConversationUrl(location.href) && (node.classList.contains('pending') || !messageId?.includes('~'))) continue;
       if (!messageId || baseline.ids.has(messageId) || baseline.nodes.has(node)) continue;
       if (turnText(node) === expected) return { messageId };
+    }
+    // Virtualized App Shell fallback: user bubble may be virtualized out of DOM immediately on long prompt send
+    if (!C.isDotConversationUrl(location.href) && !draft()) {
+      const turnNodes = [...document.querySelectorAll('[data-turn-key]')];
+      for (const node of turnNodes.reverse()) {
+        const key = node.getAttribute('data-turn-key');
+        if (!key || baseline.turnKeys?.has(key)) continue;
+        const messageId = 'data-turn-key:' + key;
+        if (baseline.ids.has(messageId)) continue;
+        if (generating() || node.querySelector('[data-talvt-turn-state]') || (baseline.url && location.href !== baseline.url)) {
+          return { messageId };
+        }
+      }
     }
     return null;
   }
@@ -2543,7 +2601,7 @@
     queueReceipt();
     if (config.features.allow && executionAllowed()) {
       clearTimeout(autoAllowTimer);
-      autoAllowTimer = setTimeout(() => { tryAutoAllow(); }, 200);
+      autoAllowTimer = setTimeout(() => { tryAutoAllow(); tryAutoReviewRun(); }, 200);
     }
     if ((enabled || targetManualEpoch() !== null) && config.heartbeatSeconds === 0) { clearTimeout(pendingTimer); pendingTimer = setTimeout(() => { void check(); }, 80); }
   });

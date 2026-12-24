@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI 辅助",
-  "version": "2.0.74",
+  "version": "2.0.75",
   "description": "ChatGPT 与 Gemini 网页辅助：本地派发、停止、模型及对话/任务模式切换、消息读取，保留自动允许与续发。",
   "permissions": [
     "storage",
@@ -12,6 +12,10 @@
   ],
   "host_permissions": [
     "https://chatgpt.com/*",
+    "https://*.oaiusercontent.com/*",
+    "https://*.oaistatic.com/*",
+    "https://*.openai.com/*",
+    "https://*.desktopcommander.app/*",
     "https://gemini.google.com/*",
     "http://127.0.0.1/*"
   ],

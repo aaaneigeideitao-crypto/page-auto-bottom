@@ -653,6 +653,57 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       return state(sender, message.tabId, message.token);
     }
     if (!C.isChatUrl(tab.url)) return { ok: false, error: '此操作仅支持 ChatGPT 对话' };
+    if (message.type === 'AIH_CLICK_REVIEW_RUN') {
+      if (!sender.tab?.id) return { ok: false, clicked: false };
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: sender.tab.id, allFrames: true },
+          func: () => {
+            try {
+              const app = document.querySelector('main#app');
+              if (!app) return { clicked: false };
+              const actions = app.querySelector('.actions');
+              if (!actions) return { clicked: false };
+              const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+              const runBtn = [...actions.querySelectorAll('button')].find(btn => {
+                if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+                const rect = btn.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return false;
+                const style = getComputedStyle(btn);
+                if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+                const txt = norm(btn.innerText || btn.textContent);
+                return btn.classList.contains('primary') && /^(?:Run|Run once|运行|执行)$/i.test(txt);
+              });
+              if (!runBtn) return { clicked: false };
+              const hasCancel = [...actions.querySelectorAll('button')].some(btn =>
+                btn !== runBtn && /^(?:Cancel|取消)$/i.test(norm(btn.innerText || btn.textContent))
+              );
+              if (!hasCancel) return { clicked: false };
+              const hintText = norm(app.querySelector('.hint')?.innerText || '');
+              const titleText = norm(app.querySelector('.title')?.innerText || '');
+              const leadText = norm(app.querySelector('.lead')?.innerText || '');
+              const isReviewPanel =
+                /Run sends it once|Check it first/i.test(hintText) ||
+                (/Run a command/i.test(titleText) && /blocked this call|confirm|waiting/i.test(leadText));
+              if (!isReviewPanel) return { clicked: false };
+              const now = Date.now();
+              const prev = Number(runBtn.dataset.aihReviewRunAt || 0);
+              if (now - prev < 15000) return { clicked: false, reason: 'cooldown' };
+              runBtn.dataset.aihReviewRunAt = String(now);
+              try { runBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+              runBtn.click();
+              return { clicked: true, label: norm(runBtn.innerText || runBtn.textContent) || 'Run', frameUrl: location.href };
+            } catch (err) {
+              return { clicked: false, error: String(err?.message || err) };
+            }
+          }
+        });
+        const hit = (results || []).map(r => r?.result).find(r => r?.clicked);
+        return hit ? { ok: true, ...hit } : { ok: true, clicked: false };
+      } catch (err) {
+        return { ok: false, clicked: false, error: String(err?.message || err) };
+      }
+    }
     if (message.type === 'AIH_HANDOFF') {
       const sourceId = C.conversationId(tab.url);
       if (!sender.tab || !sourceId || C.conversationId(message.sourceUrl) !== sourceId) throw new Error('原对话地址不匹配');

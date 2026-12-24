@@ -599,12 +599,23 @@
       if (bubbles.length) {
         return bubbles.map(bubble => bubble.getAttribute('data-vega-quote-text') ?? bubble.innerText.trim()).filter(Boolean).join('\n\n');
       }
-      const content = node.querySelector('[data-inline-copy-host]') || node.querySelector('message-content .markdown') || node.querySelector('message-content');
-      const text = content?.innerText.trim() || '';
+      const rawNodes = [
+        ...node.querySelectorAll('[data-inline-copy-host]'),
+        ...node.querySelectorAll('message-content .markdown'),
+        ...node.querySelectorAll('message-content')
+      ];
+      const containers = [];
+      for (const el of rawNodes) {
+        if (!el || containers.some(c => c === el || c.contains(el) || el.contains(c))) continue;
+        if ((el.innerText || '').trim()) containers.push(el);
+      }
+      const text = containers.map(el => el.innerText.trim()).filter(Boolean).join('\n\n');
       const links = new Map();
-      for (const link of content?.querySelectorAll('a[href]') || []) {
-        if (/^https?:/.test(link.href) && !text.includes(link.href)) {
-          links.set(link.href, C.normalizeText(link.innerText) + ' (' + link.href + ')');
+      for (const el of containers) {
+        for (const link of el.querySelectorAll('a[href]') || []) {
+          if (/^https?:/.test(link.href) && !text.includes(link.href)) {
+            links.set(link.href, C.normalizeText(link.innerText) + ' (' + link.href + ')');
+          }
         }
       }
       return text + (links.size ? '\n\n' + Array.from(links.values()).join('\n') : '');
@@ -650,8 +661,9 @@
   const BRIDGE_NOTICE_SELECTOR = '[role="alert"], [role="alertdialog"], [role="status"], [role="banner"], ' + BRIDGE_ERROR_NOTICE;
   const bridgeNoticeObservations = new WeakMap();
   function bridgeNoticeFlags(text) {
+    const isExplained429 = /\bexplained\s+http\s+429\b/i.test(text);
     const flags = {
-      rateLimited: /\brate[ -]?limit(?:ed| exceeded| reached)?\b|too many requests|\b429\b|(?:usage|message|request|daily|quota)\s+limit\s+(?:reached|exceeded)|(?:reached|exceeded|hit|used up).{0,45}(?:limit|quota)|(?:limit|quota).{0,24}(?:exhausted|exceeded|reached)|已(?:经)?达到.{0,30}(?:限额|上限)|(?:额度|配额|使用次数).{0,20}(?:用尽|耗尽|上限)|(?:请求|访问|操作).{0,10}过于频繁|受到临时限制/i.test(text),
+      rateLimited: !isExplained429 && /\brate[ -]?limit(?:ed| exceeded| reached)?\b|too many requests|\b(?:http[\s/:_-]*429|status(?:\s*code)?[\s:=]*429|error[\s:=]*429)\b|(?:usage|message|request|daily|quota)\s+limit\s+(?:reached|exceeded)|(?:reached|exceeded|hit|used up).{0,45}(?:limit|quota)|(?:limit|quota).{0,24}(?:exhausted|exceeded|reached)|已(?:经)?达到.{0,30}(?:限额|上限)|(?:额度|配额|使用次数).{0,20}(?:用尽|耗尽|上限)|(?:请求|访问|操作).{0,10}过于频繁|受到临时限制/i.test(text),
       loadError: /(?:(?:unable|failed)\s+to|could(?:n['’]t| not)|can(?:not|['’]t))\s+load|(?:error|problem)\s+loading\s+(?:this\s+)?(?:conversation|chat|task|history)|(?:无法|未能|不能|未成功)加载|加载.{0,12}(?:失败|错误)|something went wrong|internal server error|bad gateway|service unavailable|server error|\b5\d{2}\b|(?:服务|服务器).{0,12}(?:不可用|错误|故障)|出了点问题|出错了|发生(?:了)?错误/i.test(text),
       interrupted: /(?:connection|network).{0,24}(?:lost|interrupted|disconnected|closed|error)|lost (?:the )?connection|(?:网络|连接).{0,14}(?:中断|断开|断線|错误|异常)|(?:回答|响应|回應).{0,10}中断/i.test(text),
       timeout: /\b(?:timed?\s*out|timeout)\b|超时|逾时|逾時/i.test(text),
@@ -764,7 +776,7 @@
     const assistants = combined.filter(item => item.role === 'assistant');
     return {
       ok: true, provider: 'gemini', url: location.href, conversationId: C.conversationId(location.href),
-      composerReady: Boolean(editor) && !ui.uiBlocked, authRequired, challengeDetected, generating,
+      composerReady: Boolean(editor) && !ui.uiBlocked, authRequired, challengeDetected, generating, stopControlAvailable: bridgeStopControls(false).length > 0,
       draftLength: editor?.innerText.trim().length || 0, draftPreview: editor?.innerText.trim().slice(0, 140) || null,
       model: bridgeModelLabel(modelButton), reasoningEffort: bridgeEffortFromModelLabel(bridgeModelLabel(modelButton)) || observedEffort?.effort || null,
       pageMode: modes.mode, modeControl: modes, ...notices, ...ui,
