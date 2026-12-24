@@ -511,7 +511,7 @@ async function openSessionTab(spec, request, opts = {}) {
   let opened
   try {
     opened = await pabThrottledCmd('open_tab', {
-      url: spec.sessionUrl, provider: spec.isChatgpt ? 'chatgpt' : 'gemini', window: 'managed', focused: false, wait: true,
+      url: spec.sessionUrl, provider: spec.isChatgpt ? 'chatgpt' : 'gemini', window: spec.isChatgpt ? 'new' : 'managed', focused: false, wait: true,
       ...(!spec.isAgent && spec.pageMode ? { pageMode: spec.pageMode } : {}),
       ensureChatMode: spec.isChatgpt,
       recoverDot: true,

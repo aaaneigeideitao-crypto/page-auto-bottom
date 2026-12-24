@@ -1261,6 +1261,9 @@
       if (!C.isSupportedUrl(url)) throw new Error('UNSUPPORTED_AI_TAB: only ChatGPT and Gemini tabs are supported');
       const provider = C.isGeminiUrl(url) ? 'gemini' : 'chatgpt';
       if (params.provider && params.provider !== provider) throw new Error('PROVIDER_MISMATCH: tab does not match requested provider');
+      if (provider === 'chatgpt' && !tab.active) {
+        try { await chrome.tabs.update(tabId, { active: true }); } catch {}
+      }
       if (params.pageMode !== undefined && !['chat', 'work'].includes(params.pageMode)) throw new Error('INVALID_PAGE_MODE: pageMode must be chat or work');
       let continuationGuard = null;
       if (params.continuationGuard !== undefined) {

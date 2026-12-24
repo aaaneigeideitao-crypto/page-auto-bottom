@@ -626,7 +626,9 @@
       const p = document.createElement('p');
       p.textContent = text;
       node.appendChild(p);
+      try { node.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: text })); } catch {}
       node.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      try { node.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ' })); } catch {}
     }
     return draft(node) === expected;
   }
@@ -2339,6 +2341,7 @@
       await bridgeSleep(120);
     }
     let btn = null;
+    const btnDeadline = Math.min(assertActive.deadline - 2000, Date.now() + 12_000);
     for (let i = 0; i < 55; i++) {
       assertActive();
       const currentNode = composer();
@@ -2350,7 +2353,10 @@
       }
       btn = currentNode && sendButton(currentNode);
       if (btn) break;
-      await bridgeSleep(120);
+      if (Date.now() >= btnDeadline) {
+        return { ok: false, code: 'SEND_BUTTON_TIMEOUT_BEFORE_CLICK', error: 'Send button did not become enabled before click' };
+      }
+      await bridgeSleep(Math.min(120, Math.max(0, btnDeadline - Date.now())));
     }
     if (!btn) return { ok: false, code: 'NO_SEND_BUTTON', error: 'Send button did not become enabled' };
     assertActive();
