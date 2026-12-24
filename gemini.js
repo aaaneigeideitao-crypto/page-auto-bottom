@@ -1132,6 +1132,16 @@
         if (/^@[\w\s-]{0,36}$/.test(txt)) await bridgeClearComposer(ed, key, epoch);
       } catch {}
     };
+    const fallbackToPlainMention = async (reason) => {
+      await cleanupStrayMention();
+      const ed = bridgeComposer() || editor;
+      if (ed) {
+        bridgeCaretToStart(ed);
+        document.execCommand('insertText', false, '@' + targetTitle + ' ');
+        await bridgeSleep(120);
+      }
+      return { attached: true, inserted: true, fallback: 'plain_text', reason };
+    };
     document.execCommand('insertText', false, '@');
     editor.dispatchEvent(new KeyboardEvent('keyup', { key: '@', code: 'Digit2', shiftKey: true, bubbles: true }));
     const panelReady = await bridgeWait(() => {
@@ -1139,8 +1149,7 @@
       return Array.from(document.querySelectorAll('.at-mentions-v2-panel, button[id^="at-mentions-v2-item-"][role="menuitem"]')).some(visible) ? true : null;
     }, 2500);
     if (!panelReady) {
-      await cleanupStrayMention();
-      throw bridgeError('MENTION_MENU_UNAVAILABLE', 'Gemini @ 菜单未打开');
+      return await fallbackToPlainMention('MENTION_MENU_UNAVAILABLE');
     }
     if (!bridgeFindMentionOption(targetTitle)) {
       bridgeGuard(key, epoch);
@@ -1153,8 +1162,7 @@
     if (!option) {
       bridgeGuard(key, epoch);
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      await cleanupStrayMention();
-      throw bridgeError('MENTION_NOT_FOUND', '未在 Gemini @ 菜单中找到「' + targetTitle + '」');
+      return await fallbackToPlainMention('MENTION_NOT_FOUND');
     }
     bridgeGuard(key, epoch);
     option.click();
@@ -1163,8 +1171,7 @@
       return bridgeHasMentionChip(bridgeComposer(), targetTitle);
     }, 2500);
     if (!attached) {
-      await cleanupStrayMention();
-      throw bridgeError('MENTION_CHIP_FAILED', '已点击「' + targetTitle + '」，但未确认生成 @ 芯片');
+      return await fallbackToPlainMention('MENTION_CHIP_FAILED');
     }
     await bridgeSleep(120);
     return { attached: true, inserted: true };
@@ -1361,8 +1368,12 @@
     } else if (options.includeMention !== false) {
       mentionResult = await bridgeEnsureMentionChip(editor, key, epoch, REQUIRED_MENTION_TITLE);
     }
-    if (options.includeMention !== false && !bridgeHasMentionChip(bridgeComposer(), REQUIRED_MENTION_TITLE)) {
-      throw bridgeError('MENTION_CHIP_FAILED', '未确认输入框包含 @' + REQUIRED_MENTION_TITLE + ' 芯片，已取消发送');
+    const hasChipOrPlainMention = (ed) => {
+      if (bridgeHasMentionChip(ed, REQUIRED_MENTION_TITLE)) return true;
+      return bridgeComposerCleanText(ed?.innerText || '').toLocaleLowerCase().startsWith('@' + REQUIRED_MENTION_TITLE.toLocaleLowerCase());
+    };
+    if (options.includeMention !== false && !hasChipOrPlainMention(bridgeComposer())) {
+      throw bridgeError('MENTION_CHIP_FAILED', '未确认输入框包含 @' + REQUIRED_MENTION_TITLE + '（芯片或纯文本），已取消发送');
     }
     if (bridgeStripRequiredMention(bridgeComposer()?.innerText) !== expected) {
       if (!useDraft && !automatic) { try { await bridgeClearComposer(bridgeComposer(), key, epoch); } catch {} }
