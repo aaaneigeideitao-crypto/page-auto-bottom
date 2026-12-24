@@ -608,7 +608,31 @@ setInterval(() => {
   }
 }, 60_000).unref()
 
+function isTransientTabChannelError(error) {
+  const msg = String(error?.message || error || '')
+  return /message channel closed|Receiving end does not exist|Could not establish connection|Extension context invalidated|back\/forward cache/i.test(msg)
+}
+
 async function openSessionTab(spec, request, opts = {}) {
+  let lastErr = null
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return await openSessionTabOnce(spec, request, opts)
+    } catch (error) {
+      lastErr = error
+      if (attempt < 2 && isTransientTabChannelError(error)) {
+        console.warn(`[pab-http-bridge] openSessionTab transient channel error on attempt ${attempt}, retrying in 1500ms: ${error?.message || error}`)
+        await sleep(1500)
+        checkRequest(request)
+        continue
+      }
+      throw error
+    }
+  }
+  throw lastErr
+}
+
+async function openSessionTabOnce(spec, request, opts = {}) {
   await enforceTabCapBeforeOpen(spec, request, opts)
   let opened
   try {
@@ -1275,8 +1299,10 @@ const server = http.createServer(async (req, res) => {
           try {
             await closeCreatedTab(rec.tabId, request)
           } catch (error) {
-            await cleanupCreatedFailure(opened.tabId, error, request)
-            throw error
+            const msg = String(error?.message || error || '')
+            if (!/No tab with id|Tab .* was closed/i.test(msg)) {
+              console.warn(`[pab-http-bridge] new-chat close old tab ${rec.tabId} non-fatal error: ${msg}`)
+            }
           }
           rec.tabId = opened.tabId
           fsm.tabId = opened.tabId
