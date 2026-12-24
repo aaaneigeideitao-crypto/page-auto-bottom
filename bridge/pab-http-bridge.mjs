@@ -337,8 +337,101 @@ async function waitForTabSnapshot(tabId, request, attempts = 20) {
   throw lastError || codedError('BROWSER_TAB_NOT_READY', 'Browser tab did not expose a readable snapshot')
 }
 
+const sessionsStateFile = path.join(path.dirname(new URL(import.meta.url).pathname), `bridge-sessions-${port}.json`)
 const sessions = new Map()
 const createdTabIds = new Set()
+
+function persistSessionsState() {
+  try {
+    const entries = []
+    for (const [wid, rec] of sessions.entries()) {
+      entries.push([wid, {
+        isDot: Boolean(rec.isDot),
+        isAgent: Boolean(rec.isAgent),
+        isChatgpt: Boolean(rec.isChatgpt),
+        dotUrl: rec.dotUrl || null,
+        dotKey: rec.dotKey || null,
+        sessionUrl: rec.sessionUrl || null,
+        tabId: rec.tabId,
+        windowId: rec.windowId || wid,
+        conversationId: rec.conversationId || null,
+        modelSelectorAvailable: Boolean(rec.modelSelectorAvailable),
+        pageMode: rec.pageMode || null,
+        effort: rec.effort || null,
+        model: rec.model || null,
+        appliedSpec: rec.appliedSpec || null,
+        beforeUserMsgId: rec.beforeUserMsgId || null,
+        beforeAssistantMsgId: rec.beforeAssistantMsgId || null,
+        sentMessageId: rec.sentMessageId || null,
+        sentUrl: rec.sentUrl || null,
+        sentAt: rec.sentAt || null,
+        expectedUserHash: rec.expectedUserHash || null,
+        lastAssistantMsgId: rec.lastAssistantMsgId || null,
+        lastAssistantHash: rec.lastAssistantHash || null,
+        lastAssistantText: rec.lastAssistantText || null,
+      }])
+    }
+    const tmp = sessionsStateFile + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify({ sessions: entries, createdTabIds: [...createdTabIds], updatedAt: new Date().toISOString() }))
+    fs.renameSync(tmp, sessionsStateFile)
+  } catch {}
+}
+
+;(() => {
+  try {
+    if (!fs.existsSync(sessionsStateFile)) return
+    const saved = JSON.parse(fs.readFileSync(sessionsStateFile, 'utf8'))
+    for (const tid of (saved.createdTabIds || [])) {
+      if (Number.isInteger(tid)) createdTabIds.add(tid)
+    }
+    for (const [wid, rec] of (saved.sessions || [])) {
+      if (wid && rec && Number.isInteger(rec.tabId)) sessions.set(wid, rec)
+    }
+    if (sessions.size > 0) console.log(`[bridge] Restored ${sessions.size} persisted session(s) from ${path.basename(sessionsStateFile)}`)
+  } catch {}
+})()
+
+const _origSessionsSet = sessions.set.bind(sessions)
+const _origSessionsDelete = sessions.delete.bind(sessions)
+sessions.set = (k, v) => { const r = _origSessionsSet(k, v); persistSessionsState(); return r }
+sessions.delete = (k) => { const r = _origSessionsDelete(k); if (r) persistSessionsState(); return r }
+
+async function rehydrateSessionFromChrome(winId, request) {
+  let tabId = null, isDot = false, isAgent = false
+  let m = /^tab:(\d+)$/.exec(winId)
+  if (m) { tabId = Number(m[1]) }
+  else if ((m = /^dot:(\d+)$/.exec(winId))) { tabId = Number(m[1]); isDot = true }
+  else if ((m = /^gemini-agent:(\d+):/.exec(winId))) { tabId = Number(m[1]); isAgent = true }
+  if (!Number.isInteger(tabId)) return null
+  try {
+    const listed = await pabCmd('list_tabs', { fast: true }, 10_000, request)
+    const tab = (listed?.tabs || []).find(t => (t.tabId ?? t.id) === tabId)
+    if (!tab) return null
+    const url = tab.url || tab.pendingUrl || ''
+    if (!isDot && tab.isDot) isDot = true
+    if (!isAgent && isGeminiAgentUrl(url)) isAgent = true
+    const isChatgpt = !isDot && !isAgent && !isGeminiUrl(url)
+    const rec = {
+      isDot, isAgent, isChatgpt,
+      dotUrl: isDot ? url : undefined,
+      dotKey: isDot ? (tab.dot?.dotKey || url) : undefined,
+      sessionUrl: url || defaultUrl,
+      tabId,
+      windowId: winId,
+      conversationId: tab.conversationId || tab.dot?.dotKey || (isAgent ? 'gemini-agent' : String(tabId)),
+      modelSelectorAvailable: !isDot && !isAgent,
+      pageMode: isAgent ? 'agent' : undefined,
+    }
+    resetReplyState(rec)
+    if (!isDot && !isAgent) createdTabIds.add(tabId)
+    sessions.set(winId, rec)
+    console.log(`[bridge] Rehydrated live Chrome tab into session=${winId} (tabId=${tabId}, url=${url})`)
+    return rec
+  } catch (err) {
+    console.log(`[bridge] Rehydrate probe failed for ${winId}: ${err?.message || err}`)
+    return null
+  }
+}
 
 async function closeCreatedTab(tabId, request) {
   if (!createdTabIds.has(tabId)) throw codedError('BROWSER_TAB_NOT_OWNED', 'Refusing to close a tab not created by this bridge', 409)
@@ -1098,7 +1191,8 @@ const server = http.createServer(async (req, res) => {
     if (!m) return sendJson(res, 404, { error: 'Not found' })
     const winId = decodeURIComponent(m[1])
     const action = m[2]
-    const rec = sessions.get(winId)
+    let rec = sessions.get(winId)
+    if (!rec) rec = await rehydrateSessionFromChrome(winId, request)
     if (!rec) return sendJson(res, 404, { ...snapshotStateSignals({}), alive: false, generating: false,
       done: false, needsAttention: true, faultKind: 'env', code: 'BROWSER_WINDOW_CLOSED', error: 'Unknown or expired browser session' })
     const fsm = ensureSessionFsm(rec)
@@ -1302,6 +1396,7 @@ const server = http.createServer(async (req, res) => {
               rec.sentUrl = typeof receipt.url === 'string' ? receipt.url : null
               rec.sentAt = Date.now()
             }
+            persistSessionsState()
             const nextState = receipt.generating ? SessionState.GENERATING : SessionState.SETTLING
             if (fsm.canTransition(nextState)) {
               fsm.transition(nextState, 'send_confirmed')
