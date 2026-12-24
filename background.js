@@ -817,15 +817,27 @@ chrome.alarms.onAlarm.addListener(alarm => {
     globalThis.AIHelperBridge?.kick();
   }
 });
-chrome.runtime.onInstalled.addListener(() => { void ready.then(() => { notify(true); globalThis.AIHelperBridge?.kick(); }); });
+async function reinjectOpenAiTabs() {
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      const url = tab?.url || '';
+      if (!tab?.id || tab.discarded || !C.isSupportedUrl(url)) continue;
+      void chrome.scripting.executeScript({ target: { tabId: tab.id }, files: contentFiles(url) })
+        .then(() => chrome.tabs.sendMessage(tab.id, { type: 'AIH_CONFIG' }))
+        .catch(() => {});
+    }
+  } catch {}
+}
+chrome.runtime.onInstalled.addListener(() => { void ready.then(() => { notify(true); globalThis.AIHelperBridge?.kick(); void reinjectOpenAiTabs(); }); });
 chrome.runtime.onStartup.addListener(() => { void ready.then(() => mutate(async () => {
   const config = await settings(); config.windows = {};
   const stored = await chrome.storage.local.get(null);
   const restored = Object.fromEntries(Object.entries(stored).filter(([key, value]) => key.startsWith(JOB) && value?.phase !== 'confirmed').map(([key, value]) => [key, { ...value, restoreAllowed: true }]));
   await chrome.storage.local.remove(Object.keys(stored).filter(key => key.startsWith(REF)));
   await chrome.storage.local.set({ [C.SETTINGS_KEY]: config, ...restored });
-})).then(() => { notify(true); globalThis.AIHelperBridge?.kick(); }); });
-void ready.then(() => globalThis.AIHelperBridge?.kick());
+})).then(() => { notify(true); globalThis.AIHelperBridge?.kick(); void reinjectOpenAiTabs(); }); });
+void ready.then(() => { globalThis.AIHelperBridge?.kick(); void reinjectOpenAiTabs(); });
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (change.status === 'complete' && C.isSupportedUrl(tab.url)) {
     void chrome.scripting.executeScript({ target: { tabId }, files: contentFiles(tab.url) }).then(() => chrome.tabs.sendMessage(tabId, { type: 'AIH_CONFIG' })).catch(() => {});

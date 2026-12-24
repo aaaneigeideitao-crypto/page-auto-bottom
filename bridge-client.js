@@ -1247,6 +1247,15 @@
       return await sendToTab(params.tabId, 'ensure_work_mode', { mode: 'work', deadline: requestDeadline });
     }
 
+    if (action === 'navigate_tab') {
+      const tabId = params.tabId;
+      const targetUrl = typeof params.url === 'string' ? params.url.trim() : '';
+      if (!targetUrl || !C.isSupportedUrl(targetUrl)) throw new Error(`UNSUPPORTED_AI_TAB: ${targetUrl}`);
+      await beforeTabDeadline(requestDeadline, () => chrome.tabs.update(tabId, { url: targetUrl, active: true }));
+      const state = await waitForTabReady(tabId, Math.min(params.timeoutMs || 30_000, 35_000), { deadline: requestDeadline });
+      return { ok: state?.ok !== false, tabId, url: state?.url || targetUrl, state };
+    }
+
     if (action === 'set_mode') {
       if (!['chat', 'work'].includes(params.mode)) throw new Error('INVALID_PAGE_MODE: mode must be chat or work');
       return params.mode === 'work'
@@ -1261,7 +1270,7 @@
       if (!C.isSupportedUrl(url)) throw new Error('UNSUPPORTED_AI_TAB: only ChatGPT and Gemini tabs are supported');
       const provider = C.isGeminiUrl(url) ? 'gemini' : 'chatgpt';
       if (params.provider && params.provider !== provider) throw new Error('PROVIDER_MISMATCH: tab does not match requested provider');
-      if (provider === 'chatgpt' && !tab.active) {
+      if (!tab.active) {
         try { await chrome.tabs.update(tabId, { active: true }); } catch {}
       }
       if (params.pageMode !== undefined && !['chat', 'work'].includes(params.pageMode)) throw new Error('INVALID_PAGE_MODE: pageMode must be chat or work');
@@ -1496,10 +1505,13 @@
 
     if (action === 'dot_send') {
       const tab = await resolveDotTab(params);
+      if (!tab.active) {
+        try { await chrome.tabs.update(tab.id, { active: true }); } catch {}
+      }
       return await beforeTabDeadline(requestDeadline, () => withTabSendLock(tab.id, async () => {
         await beforeTabDeadline(requestDeadline, () => markSessionSending(tab, { provider: 'chatgpt', isDot: true }));
         checkCommandDeadline(requestDeadline);
-        const sent = await sendToTab(tab.id, 'send_dot', { text: params.text, deadline: requestDeadline });
+        const sent = await sendToTab(tab.id, 'send_dot', { text: params.text, clearDraft: params.clearDraft !== false, deadline: requestDeadline });
         const session = await markSessionSendResult(tab.id, sent);
         return { windowId: tab.windowId, tabId: tab.id, title: tab.title, ...sent, sessionState: session?.state || (sent?.ok ? 'generating' : 'error'), stalled: false, stallDurationMs: 0 };
       }));

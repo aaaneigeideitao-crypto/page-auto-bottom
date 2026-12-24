@@ -511,7 +511,7 @@ async function openSessionTab(spec, request, opts = {}) {
   let opened
   try {
     opened = await pabThrottledCmd('open_tab', {
-      url: spec.sessionUrl, provider: spec.isChatgpt ? 'chatgpt' : 'gemini', window: spec.isChatgpt ? 'new' : 'managed', focused: false, wait: true,
+      url: spec.sessionUrl, provider: spec.isChatgpt ? 'chatgpt' : 'gemini', window: 'new', focused: false, wait: true,
       ...(!spec.isAgent && spec.pageMode ? { pageMode: spec.pageMode } : {}),
       ensureChatMode: spec.isChatgpt,
       recoverDot: true,
@@ -550,7 +550,17 @@ async function ensureSpecApplied(rec, spec, request) {
   if (rec.isAgent) return
   if (!rec.appliedSpec) rec.appliedSpec = { pageMode: undefined, model: undefined, effort: undefined }
   if (spec.pageMode && rec.appliedSpec.pageMode !== spec.pageMode) {
-    const result = await pabCmd('set_mode', { tabId: rec.tabId, mode: spec.pageMode, recoverDot: spec.isChatgpt && spec.pageMode === 'chat' }, 45_000, request)
+    let result
+    try {
+      result = await pabCmd('set_mode', { tabId: rec.tabId, mode: spec.pageMode, recoverDot: spec.isChatgpt && spec.pageMode === 'chat' }, 45_000, request)
+    } catch (modeErr) {
+      const recoverable = ['MODE_CONTROL_UNAVAILABLE', 'DOT_RECOVERY_CONTROL_UNAVAILABLE', 'DOT_RECOVERY_NOT_READY'].includes(modeErr?.code)
+      const resetUrl = rec.sessionUrl || (rec.isChatgpt ? 'https://chatgpt.com/' : 'https://gemini.google.com/app')
+      if (!recoverable || !resetUrl) throw modeErr
+      console.log(`[bridge] ${modeErr.code} on tab=${rec.tabId}; navigating back to clean URL ${resetUrl} and retrying set_mode`)
+      await pabCmd('navigate_tab', { tabId: rec.tabId, url: resetUrl, timeoutMs: 30_000 }, 38_000, request)
+      result = await pabCmd('set_mode', { tabId: rec.tabId, mode: spec.pageMode, recoverDot: spec.isChatgpt && spec.pageMode === 'chat' }, 45_000, request)
+    }
     if (result?.ok !== true) throw codedError(result?.code || 'MODE_APPLY_FAILED', result?.error || 'Mode selection was not confirmed')
     if (spec.isChatgpt && spec.pageMode === 'chat') {
       const snapshot = await waitForTabSnapshot(rec.tabId, request, 40)
@@ -855,9 +865,6 @@ async function ensureAgentSession(spec, request) {
   }
   resetReplyState(rec)
   requireAgentIdle(rec, opened.snapshot)
-  if ((opened.snapshot.draftLength ?? opened.snapshot.draftLen ?? 0) > 0) {
-    throw codedError('DRAFT_NOT_EMPTY', 'Gemini Agent has an existing draft; it was preserved', 409)
-  }
   sessions.set(winId, rec)
   return { windowId: winId, conversationId: rec.conversationId, alive: true, grouped: false,
     ...surfaceState(rec, opened.snapshot), mode: 'gemini-agent', persistent: true }
@@ -1021,14 +1028,15 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req, request)
       const dotUrl = extractDotUrl(body.mode)
       if (dotUrl) {
+        const forceReload = Boolean(body.forceReset)
         let ensured
         try {
           try {
-            ensured = await pabThrottledCmd('dot_ensure', { url: dotUrl, window: 'new', focused: false, timeoutMs: 30_000 }, 38_000, request)
+            ensured = await pabThrottledCmd('dot_ensure', { url: dotUrl, window: 'new', focused: false, forceReload, timeoutMs: 30_000 }, 38_000, request)
           } catch (firstErr) {
             const msg = String(firstErr?.message || firstErr?.code || '')
             if (/DEADLINE|TIMEOUT|No receiving end|CHANNEL/i.test(msg) && await tryDotSelfHeal(dotUrl, firstErr?.result?.tabId, request)) {
-              ensured = await pabThrottledCmd('dot_ensure', { url: dotUrl, window: 'new', focused: false, timeoutMs: 30_000 }, 38_000, request)
+              ensured = await pabThrottledCmd('dot_ensure', { url: dotUrl, window: 'new', focused: false, forceReload, timeoutMs: 30_000 }, 38_000, request)
             } else {
               throw firstErr
             }
@@ -1060,6 +1068,12 @@ const server = http.createServer(async (req, res) => {
           rec = { isDot: true, dotUrl, dotKey, tabId, windowId: winId, conversationId: dotKey, modelSelectorAvailable: false }
           resetReplyState(rec)
           sessions.set(winId, rec)
+        } else if (forceReload) {
+          resetReplyState(rec)
+          const fsm = getSessionFsm(winId)
+          if (fsm.state !== SessionState.READY && fsm.canTransition(SessionState.READY)) {
+            fsm.transition(SessionState.READY, 'force_reset_dot')
+          }
         }
         return sendJson(res, 200, { windowId: winId, conversationId: rec.conversationId, alive: true, grouped: false, modelSelectorAvailable: false, provider: 'chatgpt', url: ensured.state.url })
       }
@@ -1247,8 +1261,13 @@ const server = http.createServer(async (req, res) => {
           checkRequest(request)
           if (sendEpoch !== (rec.commandEpoch || 0)) throw codedError('COMMAND_CANCELLED', 'The send was cancelled before submission', 409)
           const submissionVisibility = submittedTurnVisibility(rec, before)
-          if (submissionVisibility) throw codedError(submissionVisibility === 'unconfirmed' ? 'SUBMISSION_UNCONFIRMED' : 'BROWSER_BUSY',
-            'The previous submitted turn is not visible yet; the original receipt is preserved and no new message was sent', 409)
+          if (submissionVisibility === 'unconfirmed') {
+            console.log(`[bridge] Auto-reconciling stale SUBMISSION_UNCONFIRMED on idle session=${rec.windowId}`)
+            resetReplyState(rec)
+          } else if (submissionVisibility) {
+            throw codedError('BROWSER_BUSY',
+              'The previous submitted turn is not visible yet; the original receipt is preserved and no new message was sent', 409)
+          }
           if (fsm.state === SessionState.RECOVERING && fsm.canTransition(SessionState.READY)) {
             fsm.transition(SessionState.READY, 'recovered_before_send')
           }
@@ -1263,14 +1282,14 @@ const server = http.createServer(async (req, res) => {
               (!rec.pageMode || rec.appliedSpec.pageMode === rec.pageMode) &&
               (!rec.model || rec.appliedSpec.model === rec.model) &&
               (!rec.effort || rec.appliedSpec.effort === rec.effort)
+            const clearDraft = body.clearDraft !== false
             const receipt = await pabCmd(rec.isDot ? 'dot_send' : 'send_message', {
-              tabId: rec.tabId, text: body.prompt,
+              tabId: rec.tabId, text: body.prompt, clearDraft,
               ...(rec.isAgent ? { provider: 'gemini' } : !rec.isDot ? {
                 provider: rec.isChatgpt ? 'chatgpt' : 'gemini',
                 ...(specAlreadyApplied
                   ? (rec.isChatgpt ? { ensureChatMode: false } : {})
                   : { pageMode: rec.pageMode, model: rec.model, effort: rec.effort }),
-                ...(!rec.isChatgpt && (before.totalMessages ?? 0) === 0 ? { clearDraft: true } : {}),
               } : {}),
             }, 60_000, request)
             const messageId = receipt?.sentMessageId || receipt?.messageId || receipt?.latestUserMessageId
@@ -1294,7 +1313,7 @@ const server = http.createServer(async (req, res) => {
               // deadlines and generic channel errors do not prove non-submission.
               const rejectedBeforeClick = ['AUTH_REQUIRED', 'CHALLENGE_DETECTED', 'BUSY_GENERATING', 'BRIDGE_BUSY',
                 'NO_COMPOSER', 'EMPTY_TEXT', 'DRAFT_NOT_EMPTY', 'DRAFT_CHANGED', 'DRAFT_WRITE_FAILED', 'NO_SEND_BUTTON',
-                'UI_BLOCKED', 'WELLBEING_DISMISS_UNAVAILABLE', 'WELLBEING_DISMISS_UNCONFIRMED'].includes(error.code)
+                'SEND_BUTTON_TIMEOUT_BEFORE_CLICK', 'UI_BLOCKED', 'WELLBEING_DISMISS_UNAVAILABLE', 'WELLBEING_DISMISS_UNCONFIRMED'].includes(error.code)
               if (!error.transportUncertain && rejectedBeforeClick) {
                 resetReplyState(rec)
                 if (fsm.state === SessionState.SENDING && fsm.canTransition(SessionState.READY)) {

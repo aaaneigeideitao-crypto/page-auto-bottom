@@ -1311,7 +1311,7 @@
     const expected = bridgeStripRequiredMention(text);
     let existingBody = bridgeStripRequiredMention(editor.innerText);
     if (!useDraft && existingBody && existingBody !== expected) {
-      if ((params.clearDraft === true || (!agentPageAtStart && !automatic)) && before.totalMessages === 0) {
+      if (params.clearDraft !== false && !automatic) {
         try {
           for (const store of [localStorage, sessionStorage]) {
             for (let i = store.length - 1; i >= 0; i--) {
@@ -1333,7 +1333,13 @@
     if (!useDraft) {
       resetReply();
       if (options.includeMention === false) {
-        if (editor.innerText.trim() || bridgeHasMentionChip(editor)) throw bridgeError('DRAFT_NOT_EMPTY', '输入框已有草稿，请先处理');
+        if (editor.innerText.trim() || bridgeHasMentionChip(editor)) {
+          if (params.clearDraft !== false && !automatic) {
+            editor = await bridgeClearComposer(editor, key, epoch);
+          } else {
+            throw bridgeError('DRAFT_NOT_EMPTY', '输入框已有草稿，请先处理');
+          }
+        }
         await bridgeInsertMessageText(editor, expected, key, epoch);
       } else {
         const alreadyHasChip = bridgeHasMentionChip(editor, REQUIRED_MENTION_TITLE);
@@ -1359,6 +1365,7 @@
       throw bridgeError('MENTION_CHIP_FAILED', '未确认输入框包含 @' + REQUIRED_MENTION_TITLE + ' 芯片，已取消发送');
     }
     if (bridgeStripRequiredMention(bridgeComposer()?.innerText) !== expected) {
+      if (!useDraft && !automatic) { try { await bridgeClearComposer(bridgeComposer(), key, epoch); } catch {} }
       throw bridgeError('DRAFT_WRITE_FAILED', '未确认 Gemini 输入内容，请检查页面');
     }
     // Gemini Work/Agent creates or enables the send button asynchronously
@@ -1371,7 +1378,10 @@
       if (bridgeStripRequiredMention(bridgeComposer()?.innerText) !== expected) throw bridgeError('DRAFT_CHANGED', '输入内容发生变化，已取消发送');
       return bridgeSendButton();
     }, 10000);
-    if (!button) throw bridgeError('NO_SEND_BUTTON', 'Gemini 发送按钮未就绪，内容仍保留在输入框');
+    if (!button) {
+      if (!useDraft && !automatic) { try { await bridgeClearComposer(bridgeComposer(), key, epoch); } catch {} }
+      throw bridgeError('NO_SEND_BUTTON', 'Gemini 发送按钮未就绪，已自动清空未发草稿');
+    }
     const priorUsers = new Set(bridgeMessages().filter(item => item.role === 'user').map(item => item.id));
     const agentPage = agentPageAtStart || C.isGeminiAgentUrl(location.href);
     const workMode = workModeAtStart || bridgeModeState().mode === 'work';

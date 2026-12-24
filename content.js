@@ -447,17 +447,22 @@
   function tryAutoDotOption() {
     if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return false;
     if (!C.isDotUrl(location.href)) return false;
-    if (permissionBlocked() || dotActivity() === true) return false;
+    // Note: Dot keeps showing the gear/dots activity indicator while displaying an interactive
+    // option card, so do NOT gate on dotActivity() === true here.
+    if (permissionBlocked()) return false;
     const rows = dotMessageRows();
     if (!rows.length) return false;
-    const lastRow = rows.at(-1);
-    if (!lastRow || lastRow.classList.contains('self') || lastRow.classList.contains('pending')) return false;
-    const options = findDotOptionGroup(lastRow);
-    if (!options) return false;
+    let targetRow = null, options = null;
+    for (const row of rows.slice(-5).reverse()) {
+      if (!row || row.classList.contains('self') || row.classList.contains('pending')) continue;
+      const found = findDotOptionGroup(row);
+      if (found) { targetRow = row; options = found; break; }
+    }
+    if (!targetRow || !options) return false;
     const now = Date.now();
-    const prevRowAt = dotOptionClickedAt.get(lastRow) || 0;
+    const prevRowAt = dotOptionClickedAt.get(targetRow) || 0;
     if (now - prevRowAt < 15000) return false;
-    const cardText = turnText(lastRow) || C.normalizeText(lastRow.innerText || '');
+    const cardText = turnText(targetRow) || C.normalizeText(targetRow.innerText || '');
     const cardHash = C.hash(cardText + '|' + options.map(o => o.text).join('|'));
     if (cardHash === lastDotOptionHash && now - lastDotOptionAt < 15000) return false;
     const cardClean = stripDotNegations(cardText);
@@ -465,13 +470,20 @@
       status('waiting-user-decision', '检测到高风险确认选项，等待手动选择');
       return false;
     }
-    const safeOptions = options.filter(o => !DOT_OPT_HIGH_RISK_RE.test(stripDotNegations(o.text)));
-    const picked = safeOptions.find(o => !DOT_OPT_DEFER_RE.test(o.text)) || null;
+    // Default to Option 1 unless Option 1 itself triggers the irreversible high-risk redline.
+    const firstOpt = options[0];
+    let picked = null;
+    if (firstOpt && !DOT_OPT_HIGH_RISK_RE.test(stripDotNegations(firstOpt.text))) {
+      picked = firstOpt;
+    } else {
+      const safeOptions = options.filter(o => !DOT_OPT_HIGH_RISK_RE.test(stripDotNegations(o.text)));
+      picked = safeOptions.find(o => !DOT_OPT_DEFER_RE.test(o.text)) || safeOptions[0] || null;
+    }
     if (!picked) {
       status('waiting-user-decision', '无安全自动推进选项，等待手动选择');
       return false;
     }
-    dotOptionClickedAt.set(lastRow, now);
+    dotOptionClickedAt.set(targetRow, now);
     lastDotOptionHash = cardHash;
     lastDotOptionAt = now;
     try { picked.btn.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
@@ -2324,10 +2336,21 @@
 
     const node = composer();
     if (!node) return { ok: false, code: 'NO_COMPOSER', error: 'ChatGPT composer textarea not found' };
+    const cleanupDraft = () => {
+      try {
+        const cur = composer();
+        if (cur && draft(cur)) writeDraft(cur, '');
+      } catch {}
+    };
+    if (draft(node) && params.clearDraft !== false) {
+      writeDraft(node, '');
+      await bridgeSleep(80);
+    }
 
     const baseline = bridgeUserBaseline();
     assertActive();
     if (!writeDraft(node, text)) {
+      cleanupDraft();
       return { ok: false, code: 'DRAFT_WRITE_FAILED', error: 'Failed to populate composer text' };
     }
     const expectedNormalized = C.normalizeText(text);
@@ -2336,6 +2359,7 @@
     if (verifyNode && draft(verifyNode) !== expectedNormalized) {
       assertActive();
       if (!writeDraft(verifyNode, text)) {
+        cleanupDraft();
         return { ok: false, code: 'DRAFT_OVERWRITTEN', error: 'Composer text reverted before send' };
       }
       await bridgeSleep(120);
@@ -2354,11 +2378,15 @@
       btn = currentNode && sendButton(currentNode);
       if (btn) break;
       if (Date.now() >= btnDeadline) {
+        cleanupDraft();
         return { ok: false, code: 'SEND_BUTTON_TIMEOUT_BEFORE_CLICK', error: 'Send button did not become enabled before click' };
       }
       await bridgeSleep(Math.min(120, Math.max(0, btnDeadline - Date.now())));
     }
-    if (!btn) return { ok: false, code: 'NO_SEND_BUTTON', error: 'Send button did not become enabled' };
+    if (!btn) {
+      cleanupDraft();
+      return { ok: false, code: 'NO_SEND_BUTTON', error: 'Send button did not become enabled' };
+    }
     assertActive();
     btn.click();
 
@@ -2406,7 +2434,22 @@
 
     const node = composer();
     if (!node) return { ok: false, code: 'NO_COMPOSER', error: 'Dot composer textbox not found' };
-    if (draft(node)) return { ok: false, code: 'DRAFT_NOT_EMPTY', error: 'Existing Dot draft was preserved' };
+    const cleanupDotDraft = () => {
+      try {
+        const cur = composer();
+        if (cur && draft(cur)) writeDraft(cur, '');
+      } catch {}
+    };
+    if (draft(node)) {
+      if (params.clearDraft === false) {
+        return { ok: false, code: 'DRAFT_NOT_EMPTY', error: 'Existing Dot draft was preserved' };
+      }
+      writeDraft(node, '');
+      await bridgeSleep(100);
+      if (draft(composer() || node)) {
+        return { ok: false, code: 'DRAFT_NOT_EMPTY', error: 'Failed to clear existing Dot draft' };
+      }
+    }
 
     const beforeRows = dotMessageRows().map((a, i) => extractDotMessage(a, i));
     const beforeIds = new Set(beforeRows.map(m => m.messageId));
@@ -2415,15 +2458,20 @@
 
     assertActive();
     if (!writeDraft(node, text)) {
+      cleanupDotDraft();
       return { ok: false, code: 'DRAFT_WRITE_FAILED', error: 'Failed to populate Dot composer text' };
     }
     const expectedNormalized = C.normalizeText(text);
     await bridgeSleep(150);
     assertActive();
     const verifyNode = composer();
-    if (!verifyNode || draft(verifyNode) !== expectedNormalized) return { ok: false, code: 'DRAFT_CHANGED', error: 'Dot draft changed before send; preserved without retrying' };
+    if (!verifyNode || draft(verifyNode) !== expectedNormalized) {
+      cleanupDotDraft();
+      return { ok: false, code: 'DRAFT_CHANGED', error: 'Dot draft changed before send; cleared for retry' };
+    }
 
     let btn = null;
+    const btnDeadline = Math.min(assertActive.deadline - 2000, Date.now() + 12_000);
     for (let i = 0; i < 55; i++) {
       assertActive();
       const curNode = composer();
@@ -2435,12 +2483,25 @@
       }
       btn = curNode && sendButton(curNode);
       if (btn) break;
-      await bridgeSleep(120);
+      if (Date.now() >= btnDeadline) {
+        cleanupDotDraft();
+        return { ok: false, code: 'SEND_BUTTON_TIMEOUT_BEFORE_CLICK', error: 'Dot send button did not become enabled before click' };
+      }
+      await bridgeSleep(Math.min(120, Math.max(0, btnDeadline - Date.now())));
     }
-    if (!btn) return { ok: false, code: 'NO_SEND_BUTTON', error: 'Dot send button did not become enabled' };
+    if (!btn) {
+      cleanupDotDraft();
+      return { ok: false, code: 'NO_SEND_BUTTON', error: 'Dot send button did not become enabled' };
+    }
     assertActive();
-    if (draft() !== expectedNormalized) return { ok: false, code: 'DRAFT_CHANGED', error: 'Dot draft changed before send; preserved without retrying' };
-    if (generating() || dotActivity() !== false) return { ok: false, code: 'BUSY_GENERATING', error: 'Dot activity changed before send' };
+    if (draft() !== expectedNormalized) {
+      cleanupDotDraft();
+      return { ok: false, code: 'DRAFT_CHANGED', error: 'Dot draft changed before send; cleared for retry' };
+    }
+    if (generating() || dotActivity() !== false) {
+      cleanupDotDraft();
+      return { ok: false, code: 'BUSY_GENERATING', error: 'Dot activity changed before send' };
+    }
     btn.click();
 
     const stripDotMarkdown = (s) => C.normalizeText(
