@@ -1552,6 +1552,10 @@
     }
 
     if (action === 'close_target') {
+      const storedSettings = C.normalizeSettings((await chrome.storage.local.get(C.SETTINGS_KEY))[C.SETTINGS_KEY]);
+      if (!storedSettings.autoCloseTabsEnabled && params.force !== true) {
+        throw new Error('REFUSE_CLOSE_DISABLED: 自动关闭标签页已在插件中全局关闭');
+      }
       const forceDot = params.forceDot === true;
       const forceAnchor = params.forceAnchor === true;
       if (Number.isInteger(params.tabId)) {

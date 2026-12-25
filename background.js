@@ -67,7 +67,7 @@ async function windowSettings(windowId) {
   const windowPrompt = typeof prefs.prompt === 'string' ? prefs.prompt.trim() : '';
   const hasWindowHeartbeat = Number.isInteger(prefs.heartbeatSeconds) && prefs.heartbeatSeconds >= 0 && prefs.heartbeatSeconds <= 86400;
   const windowHeartbeatSeconds = hasWindowHeartbeat ? prefs.heartbeatSeconds : null;
-  const config = C.normalizeSettings({ ...base, ...prefs, geminiEnabled: base.geminiEnabled, heartbeatSeconds: hasWindowHeartbeat ? windowHeartbeatSeconds : base.heartbeatSeconds, prompt: windowPrompt || base.prompt, features: { ...base.features, ...prefs.features } });
+  const config = C.normalizeSettings({ ...base, ...prefs, geminiEnabled: base.geminiEnabled, autoCloseTabsEnabled: base.autoCloseTabsEnabled, heartbeatSeconds: hasWindowHeartbeat ? windowHeartbeatSeconds : base.heartbeatSeconds, prompt: windowPrompt || base.prompt, features: { ...base.features, ...prefs.features } });
   return { ...config, windowPrompt, globalPrompt: base.prompt, windowHeartbeatSeconds, globalHeartbeatSeconds: base.heartbeatSeconds };
 }
 chrome.windows.onRemoved.addListener(windowId => { void chrome.storage.local.remove(WINDOW_PREF + windowId); });
@@ -487,6 +487,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (message.type === 'AIH_GEMINI') {
       if (sender.tab || sender.url !== chrome.runtime.getURL('popup.html') || typeof message.enabled !== 'boolean') throw new Error('请从插件的 Gemini 全局开关操作');
       await setGeminiEnabled(message.enabled);
+      return state(sender, message.tabId, message.token);
+    }
+    if (message.type === 'AIH_AUTO_CLOSE_TABS') {
+      if (sender.tab || sender.url !== chrome.runtime.getURL('popup.html') || typeof message.enabled !== 'boolean') throw new Error('请从插件的全局开关操作');
+      await mutate(async () => {
+        const config = await settings();
+        config.autoCloseTabsEnabled = message.enabled === true;
+        await chrome.storage.local.set({ [C.SETTINGS_KEY]: C.normalizeSettings(config) });
+      });
       return state(sender, message.tabId, message.token);
     }
     const tab = await currentTab(sender, message.tabId);

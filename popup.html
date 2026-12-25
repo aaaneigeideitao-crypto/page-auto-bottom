@@ -14,6 +14,10 @@
         <label title="对所有 Gemini 网页生效。最新回复完成且含「继续」或“继续”时自动发送“继续 @Desktop Commander Remote Mcp”"><input id="gemini-enabled" type="checkbox" disabled><span>Gemini 自动允许与续发</span></label>
         <span id="gemini-state" class="muted">读取中…</span>
       </div>
+      <div class="row gemini-global">
+        <label title="全局生效。关闭后，桥接服务不会自动清理或关闭任何 AI 标签页/窗口（适合人工配置期间使用）"><input id="auto-close-tabs-enabled" type="checkbox" disabled><span>允许自动关闭标签页</span></label>
+        <span id="auto-close-tabs-state" class="muted">读取中…</span>
+      </div>
       <section class="agent-timer" aria-label="Gemini Agent 定时发送">
         <div class="row agent-timer-heading">
           <label title="仅在 gemini.google.com/agent 页面按间隔发送自定义文字；独立于 Gemini 自动允许与续发。"><input id="agent-timer-enabled" type="checkbox" disabled><span>Gemini Agent 定时发送</span></label>

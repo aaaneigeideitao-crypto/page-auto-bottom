@@ -11,6 +11,8 @@ const ui = {
   current: document.getElementById("current-enabled"),
   gemini: document.getElementById("gemini-enabled"),
   geminiState: document.getElementById("gemini-state"),
+  autoCloseTabs: document.getElementById("auto-close-tabs-enabled"),
+  autoCloseTabsState: document.getElementById("auto-close-tabs-state"),
   agentTimer: document.getElementById("agent-timer-enabled"),
   agentTimerState: document.getElementById("agent-timer-state"),
   agentTimerSeconds: document.getElementById("agent-timer-seconds"),
@@ -81,6 +83,9 @@ function render(next = state) {
   ui.gemini.disabled = busy || !ready;
   if (!busy) ui.gemini.checked = settings?.geminiEnabled === true;
   ui.geminiState.textContent = !ready ? "读取中…" : settings.geminiEnabled ? "全局已开启" : "全局已关闭";
+  ui.autoCloseTabs.disabled = busy || !ready;
+  if (!busy) ui.autoCloseTabs.checked = settings?.autoCloseTabsEnabled === true;
+  ui.autoCloseTabsState.textContent = !ready ? "读取中…" : settings.autoCloseTabsEnabled ? "全局已开启" : "全局已禁止";
   ui.agentTimer.disabled = ui.agentTimerSeconds.disabled = ui.agentTimerText.disabled = ui.agentTimerSave.disabled = !ready || busy;
   if (!busy) {
     ui.agentTimer.checked = settings?.geminiAgentTimerEnabled === true;
@@ -164,7 +169,7 @@ async function act(message) {
   if (message.type === "AIH_NOW") { ui.status.textContent = "正在立即检查…"; ui.status.title = "正在立即检查…"; }
   try {
     const stopping = ((message.type === "AIH_ALL" || message.type === "AIH_WINDOW") && message.enabled === false) || (message.type === "AIH_EXECUTION_ALL" && message.action === "pause");
-    if (message.type !== "AIH_GEMINI" && !stopping && !(await savePrompt())) throw new Error("提示词尚未保存，请保存成功后再开始");
+    if (message.type !== "AIH_GEMINI" && message.type !== "AIH_AUTO_CLOSE_TABS" && !stopping && !(await savePrompt())) throw new Error("提示词尚未保存，请保存成功后再开始");
     await enqueue(message, sequence);
     setError();
   } catch (error) {
@@ -205,6 +210,7 @@ ui.refreshAll.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mod
 ui.refreshErrors.addEventListener("click", () => act({ type: "AIH_REFRESH_ALL", mode: "errors" }));
 ui.current.addEventListener("change", () => act({ type: "AIH_WINDOW", windowId: state?.windowId, enabled: ui.current.checked }));
 ui.gemini.addEventListener("change", () => act({ type: "AIH_GEMINI", enabled: ui.gemini.checked }));
+ui.autoCloseTabs.addEventListener("change", () => act({ type: "AIH_AUTO_CLOSE_TABS", enabled: ui.autoCloseTabs.checked }));
 async function saveAgentTimer() {
   clearTimeout(agentTimerSaveTimer);
   agentTimerSaveTimer = null;
