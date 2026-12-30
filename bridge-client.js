@@ -801,6 +801,7 @@
   }
 
   async function waitForTabReady(tabId, timeoutMs = 45_000, { expectedDotKey = null, deadline: sharedDeadline = null } = {}) {
+    const startedAt = Date.now();
     const deadline = commandDeadline({ deadline: sharedDeadline, timeoutMs });
     let lastInfo = null;
     let lastError = null;
@@ -819,7 +820,10 @@
       if (tab.status === 'complete' && expectedDotKey && C.dotKey(currentUrl) !== expectedDotKey) {
         return { ok: false, code: 'DOT_TARGET_MISMATCH', url: currentUrl, timedOut: false, error: 'Dot tab did not reach the requested conversation' };
       }
-      if (tab.status === 'complete' && C.isSupportedUrl(currentUrl)) {
+      const readyToInspect =
+        C.isSupportedUrl(currentUrl) &&
+        (tab.status === 'complete' || (C.isGeminiUrl(currentUrl) && Date.now() - startedAt >= 2000));
+      if (readyToInspect) {
         try {
           let info = await beforeTabDeadline(deadline, () => sendToTab(tabId, 'inspect', { last: 0, deadline }));
           lastInfo = info;
@@ -838,7 +842,7 @@
             lastInfo = info;
           }
           if (info?.uiBlocked) return { ...info, ok: false, code: info.code || 'UI_BLOCKED', error: info.error || 'A dialog is blocking the browser page' };
-          if (info?.ok && info.composerReady) return info;
+          if (info?.ok && info.composerReady && (tab.status === 'complete' || !C.isGeminiUrl(currentUrl) || info.pageMode || Date.now() - startedAt >= 5000)) return info;
         } catch (error) {
           if (isCommandDeadlineError(error)) throw error;
           lastError = error?.message || String(error);
@@ -1197,7 +1201,11 @@
           if (state?.ok && modeResult?.ok !== false && wantsWork) {
             modeResult = await beforeTabDeadline(initDeadline, () => sendToTab(tab.id, 'ensure_work_mode', { mode: 'work', deadline: initDeadline }));
           } else if (!modeResult && state?.ok && wantsChat) {
-            modeResult = await ensureChatModeForTab(tab.id, { recoverDot: params.recoverDot === true || provider === 'chatgpt', timeoutMs: remainingMs(), deadline: initDeadline });
+            if (provider === 'gemini' && state.pageMode === 'chat') {
+              modeResult = { ok: true, provider: 'gemini', changed: false, mode: 'chat', pageMode: 'chat' };
+            } else {
+              modeResult = await ensureChatModeForTab(tab.id, { recoverDot: params.recoverDot === true || provider === 'chatgpt', timeoutMs: remainingMs(), deadline: initDeadline });
+            }
           }
           if (modeResult?.ok) {
             state = await waitForTabReady(tab.id, remainingMs(), { expectedDotKey, deadline: initDeadline });
@@ -1382,6 +1390,7 @@
         appendRule: Boolean(params.appendRule),
         clearDraft: params.clearDraft === true,
         deadline: requestDeadline,
+        ...(Array.isArray(params.attachments) && params.attachments.length ? { attachments: params.attachments } : {}),
         ...(continuationGuard ? { continuationGuard } : {}),
         ...(agentTimerGuard ? { agentTimerGuard } : {}),
       });
@@ -1504,6 +1513,9 @@
     }
 
     if (action === 'dot_send') {
+      if (Array.isArray(params.attachments) && params.attachments.length) {
+        return { ok: false, code: 'ATTACHMENT_UNSUPPORTED', error: 'Dot surface does not accept image attachments' };
+      }
       const tab = await resolveDotTab(params);
       if (!tab.active) {
         try { await chrome.tabs.update(tab.id, { active: true }); } catch {}

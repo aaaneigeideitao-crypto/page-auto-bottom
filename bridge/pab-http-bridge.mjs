@@ -1041,11 +1041,50 @@ async function ensureAgentSession(spec, request) {
     ...surfaceState(rec, opened.snapshot), mode: 'gemini-agent', persistent: true }
 }
 
+const MAX_BRIDGE_BODY_BYTES = 16 * 1024 * 1024
+const ALLOWED_ATTACHMENT_MIME = new Set(['image/png', 'image/jpeg', 'image/webp'])
+function normalizeBridgeAttachments(raw) {
+  if (raw == null) return []
+  if (!Array.isArray(raw)) throw codedError('ATTACHMENT_INVALID', 'attachments must be an array', 400)
+  if (raw.length > 4) throw codedError('ATTACHMENT_INVALID', 'At most 4 image attachments are allowed per send', 400)
+  let totalB64 = 0
+  const out = []
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i]
+    if (!item || typeof item !== 'object') throw codedError('ATTACHMENT_INVALID', `Attachment #${i + 1} must be an object`, 400)
+    const mimeType = String(item.mimeType || '').trim().toLowerCase()
+    if (!ALLOWED_ATTACHMENT_MIME.has(mimeType)) {
+      throw codedError('ATTACHMENT_INVALID', `Unsupported attachment mimeType: ${mimeType || 'empty'}`, 400)
+    }
+    const base64 = String(item.base64 || '').replace(/\s+/g, '')
+    if (base64.length < 16 || base64.length > 4_500_000 || !/^[A-Za-z0-9+/=]+$/.test(base64)) {
+      throw codedError('ATTACHMENT_INVALID', `Attachment #${i + 1} base64 is invalid or exceeds 3.3MB limit`, 400)
+    }
+    totalB64 += base64.length
+    if (totalB64 > 12_000_000) {
+      throw codedError('ATTACHMENT_INVALID', 'Total attachments base64 size exceeds 12MB limit', 400)
+    }
+    const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png'
+    const filename = String(item.filename || `evidence-${i + 1}.${ext}`).trim().slice(0, 160) || `evidence-${i + 1}.${ext}`
+    out.push({ filename, mimeType, base64 })
+  }
+  return out
+}
+
 function readBody(req, request) {
   checkRequest(request)
   return new Promise((resolve, reject) => {
+    let totalBytes = 0
     const chunks = []
-    const onData = chunk => chunks.push(chunk)
+    const onData = chunk => {
+      totalBytes += chunk.length
+      if (totalBytes > MAX_BRIDGE_BODY_BYTES) {
+        onError(codedError('PAYLOAD_TOO_LARGE', `Request body exceeds ${MAX_BRIDGE_BODY_BYTES} bytes`, 413))
+        try { req.destroy() } catch {}
+        return
+      }
+      chunks.push(chunk)
+    }
     const cleanup = () => {
       req.removeListener('data', onData)
       req.removeListener('end', onEnd)
@@ -1416,6 +1455,10 @@ const server = http.createServer(async (req, res) => {
 
     if (action === 'send' && req.method === 'POST') {
       const body = await readBody(req, request)
+      const attachments = normalizeBridgeAttachments(body.attachments)
+      if (rec.isDot && attachments.length > 0) {
+        throw codedError('ATTACHMENT_UNSUPPORTED', 'Dot surface does not accept image attachments', 400)
+      }
       const sendEpoch = rec.commandEpoch || 0
       const fsmEpoch = fsm.epoch
       const out = await fsm.enqueue('send', async () => {
@@ -1461,13 +1504,14 @@ const server = http.createServer(async (req, res) => {
             const clearDraft = body.clearDraft !== false
             const receipt = await pabCmd(rec.isDot ? 'dot_send' : 'send_message', {
               tabId: rec.tabId, text: body.prompt, clearDraft,
+              ...(attachments.length ? { attachments } : {}),
               ...(rec.isAgent ? { provider: 'gemini' } : !rec.isDot ? {
                 provider: rec.isChatgpt ? 'chatgpt' : 'gemini',
                 ...(specAlreadyApplied
                   ? (rec.isChatgpt ? { ensureChatMode: false } : {})
                   : { pageMode: rec.pageMode, model: rec.model, effort: rec.effort }),
               } : {}),
-            }, 60_000, request)
+            }, attachments.length ? 90_000 : 60_000, request)
             const messageId = receipt?.sentMessageId || receipt?.messageId || receipt?.latestUserMessageId
             if (receipt?.ok !== true || receipt.submitted !== true ||
                 typeof messageId !== 'string' || !messageId.trim() || messageId === rec.beforeUserMsgId) {
@@ -1490,7 +1534,8 @@ const server = http.createServer(async (req, res) => {
               // deadlines and generic channel errors do not prove non-submission.
               const rejectedBeforeClick = ['AUTH_REQUIRED', 'CHALLENGE_DETECTED', 'BUSY_GENERATING', 'BRIDGE_BUSY',
                 'NO_COMPOSER', 'EMPTY_TEXT', 'DRAFT_NOT_EMPTY', 'DRAFT_CHANGED', 'DRAFT_WRITE_FAILED', 'NO_SEND_BUTTON',
-                'SEND_BUTTON_TIMEOUT_BEFORE_CLICK', 'UI_BLOCKED', 'WELLBEING_DISMISS_UNAVAILABLE', 'WELLBEING_DISMISS_UNCONFIRMED'].includes(error.code)
+                'SEND_BUTTON_TIMEOUT_BEFORE_CLICK', 'UI_BLOCKED', 'WELLBEING_DISMISS_UNAVAILABLE', 'WELLBEING_DISMISS_UNCONFIRMED',
+                'ATTACHMENT_INVALID', 'ATTACHMENT_UNSUPPORTED', 'ATTACHMENT_INPUT_NOT_FOUND', 'ATTACHMENT_UPLOAD_TIMEOUT', 'ATTACHMENT_CLEANUP_FAILED'].includes(error.code)
               if (!error.transportUncertain && rejectedBeforeClick) {
                 resetReplyState(rec)
                 if (fsm.state === SessionState.SENDING && fsm.canTransition(SessionState.READY)) {

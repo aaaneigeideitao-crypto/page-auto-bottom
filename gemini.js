@@ -586,35 +586,60 @@
     const key = C.pageKey(location.href);
     const transcript = document.querySelector('article[aria-label="对话"], article[aria-label="Conversation"]');
     if (selected) rememberMode(key, selected.mode);
+    const isWorkPath = C.isGeminiAgentUrl(location.href) || /^\/work(?:\/|$)/i.test(location.pathname);
     return {
-      mode: selected?.mode || (C.isGeminiAgentUrl(location.href) ? 'work' : null) ||
-        rememberedMode(key) || (transcript && bridgeComposer() ? 'chat' : null),
+      mode: selected?.mode || (isWorkPath ? 'work' : null) ||
+        rememberedMode(key) || (bridgeComposer() ? 'chat' : null),
       switchAvailable: modes.some(item => !item.disabled),
       options: modes.map(({ node, ...item }) => item)
     };
+  }
+  function bridgeExtractHiddenText(el) {
+    const clone = el.cloneNode(true);
+    for (const junk of clone.querySelectorAll('style, script, noscript, svg, mat-icon, button, .code-block-decoration, .buttons-container')) {
+      junk.remove();
+    }
+    for (const br of clone.querySelectorAll('br')) br.replaceWith('\n');
+    for (const cell of clone.querySelectorAll('td, th')) cell.append('\t');
+    for (const block of clone.querySelectorAll('p, li, tr, pre, blockquote, h1, h2, h3, h4, h5, h6, hr')) {
+      block.append('\n');
+    }
+    return (clone.textContent || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+  function bridgeExtractElementText(el) {
+    const visible = (el.innerText || '').trim();
+    if (visible && !el.querySelector('.pending')) return visible;
+    const fallback = bridgeExtractHiddenText(el);
+    return fallback.length > visible.length ? fallback : visible;
   }
   function bridgeMessageText(node) {
     if (node.matches(ASSISTANT_TURN_SELECTOR)) {
       const bubbles = Array.from(node.querySelectorAll('[data-testid="vega-response-bubble"]'));
       if (bubbles.length) {
-        return bubbles.map(bubble => bubble.getAttribute('data-vega-quote-text') ?? bubble.innerText.trim()).filter(Boolean).join('\n\n');
+        return bubbles.map(bubble => bubble.getAttribute('data-vega-quote-text') ?? bridgeExtractElementText(bubble)).filter(Boolean).join('\n\n');
       }
       const rawNodes = [
         ...node.querySelectorAll('[data-inline-copy-host]'),
         ...node.querySelectorAll('message-content .markdown'),
         ...node.querySelectorAll('message-content')
       ];
-      const containers = [];
+      const extracted = [];
       for (const el of rawNodes) {
-        if (!el || containers.some(c => c === el || c.contains(el) || el.contains(c))) continue;
-        if ((el.innerText || '').trim()) containers.push(el);
+        if (!el || extracted.some(item => item.el === el || item.el.contains(el) || el.contains(item.el))) continue;
+        const chunk = bridgeExtractElementText(el);
+        if (chunk) extracted.push({ el, text: chunk });
       }
-      const text = containers.map(el => el.innerText.trim()).filter(Boolean).join('\n\n');
+      const containers = extracted.map(item => item.el);
+      const text = extracted.map(item => item.text).filter(Boolean).join('\n\n');
       const links = new Map();
       for (const el of containers) {
         for (const link of el.querySelectorAll('a[href]') || []) {
           if (/^https?:/.test(link.href) && !text.includes(link.href)) {
-            links.set(link.href, C.normalizeText(link.innerText) + ' (' + link.href + ')');
+            links.set(link.href, C.normalizeText(link.innerText || link.textContent || '') + ' (' + link.href + ')');
           }
         }
       }
@@ -1052,7 +1077,16 @@
     } finally { await bridgeCloseModelMenu(key, epoch); }
   }
   async function bridgeSetMode(mode, key, epoch) {
-    const before = bridgeModeState();
+    let before = bridgeModeState();
+    if (before.mode !== mode && !before.options.length) {
+      await bridgeWait(() => {
+        bridgeGuard(key, epoch);
+        const st = bridgeModeState();
+        if (st.mode === mode || st.options.length) { before = st; return true; }
+        return null;
+      }, 6000);
+      before = bridgeModeState();
+    }
     if (before.mode === mode) return { ok: true, provider: 'gemini', changed: false, mode, pageMode: mode };
     if (bridgeGenerating()) throw bridgeError('BUSY_GENERATING', 'Gemini 正在回答，请先停止');
     const option = before.options.find(item => item.mode === mode && !item.disabled);
@@ -1379,6 +1413,89 @@
       if (!useDraft && !automatic) { try { await bridgeClearComposer(bridgeComposer(), key, epoch); } catch {} }
       throw bridgeError('DRAFT_WRITE_FAILED', '未确认 Gemini 输入内容，请检查页面');
     }
+    if (Array.isArray(params.attachments) && params.attachments.length) {
+      if (automatic) throw bridgeError('ATTACHMENT_UNSUPPORTED', '自动续发不支持附带图片附件');
+      const files = C.decodeAttachmentsToFiles(params.attachments);
+      if (!files.length) throw bridgeError('ATTACHMENT_INVALID', '图片附件解码失败');
+      const previewCards = () => {
+        const cards = Array.from(document.querySelectorAll('uploader-file-preview, [data-test-id="file-preview"]'))
+          .filter(node => visible(node) && !node.closest(TURN_SELECTOR));
+        if (cards.length) {
+          return cards.filter(node => !cards.some(other => other !== node && other.contains(node)));
+        }
+        return Array.from(document.querySelectorAll('.file-preview-container img, .input-area-container img[src^="blob:"], .input-area-container img[src^="data:image"]'))
+          .filter(node => visible(node) && !node.closest(TURN_SELECTOR));
+      };
+      const uploadingNodes = () => Array.from(document.querySelectorAll(
+        'uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"], .file-preview-container mat-progress-spinner, .file-preview-container [role="progressbar"], .file-preview-container .loading-indicator'
+      )).filter(node => visible(node) && !node.closest(TURN_SELECTOR));
+      const previewImagesLoaded = (cards) => {
+        const imgs = cards.flatMap(card => card.tagName === 'IMG' ? [card] : Array.from(card.querySelectorAll('img')));
+        return imgs.length > 0 && imgs.every(img => img.complete && img.naturalWidth > 0);
+      };
+      const isUploadReady = (target) => {
+        const cards = previewCards();
+        if (cards.length < target) return false;
+        const spinners = uploadingNodes();
+        if (spinners.length === 0) return true;
+        // Fallback: if preview thumbnail image is fully decoded and Send button is enabled, upload is done
+        return previewImagesLoaded(cards) && Boolean(bridgeSendButton());
+      };
+      const cleanupGeminiAttachments = async () => {
+        for (let pass = 0; pass < 3; pass++) {
+          const rmBtns = Array.from(document.querySelectorAll(
+            'uploader-file-preview button, [data-test-id="file-preview"] button, .file-preview-container button'
+          )).filter(node => !node.closest(TURN_SELECTOR));
+          if (!rmBtns.length) break;
+          for (const b of rmBtns) { try { b.click(); } catch {} }
+          await bridgeSleep(250);
+        }
+      };
+      const beforeCount = previewCards().length;
+      const targetCount = beforeCount + files.length;
+      const dt = C.buildFileDataTransfer(files);
+      const ed = bridgeComposer();
+      if (!ed) throw bridgeError('ATTACHMENT_INPUT_NOT_FOUND', '未找到 Gemini 输入框以粘贴图片');
+      try {
+        ed.focus();
+        ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      } catch {}
+      // First wait briefly to see if paste was accepted by Gemini
+      let attachedReady = await bridgeWait(() => {
+        bridgeGuard(key, epoch);
+        bridgeAssertUiReady();
+        return isUploadReady(targetCount) ? true : null;
+      }, 3000);
+      // Only fall back to input[type=file] if paste did NOT create any preview card
+      if (!attachedReady && previewCards().length <= beforeCount) {
+        const fileInput = Array.from(document.querySelectorAll('input[type="file"]')).find(node => !node.disabled);
+        if (fileInput) {
+          try {
+            fileInput.files = dt.files;
+            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+          } catch {}
+        }
+      }
+      if (!attachedReady) {
+        attachedReady = await bridgeWait(() => {
+          bridgeGuard(key, epoch);
+          bridgeAssertUiReady();
+          return isUploadReady(targetCount) ? true : null;
+        }, 24000);
+      }
+      if (!attachedReady) {
+        const diagCards = previewCards().map(n => n.tagName.toLowerCase() + (n.className ? '.' + String(n.className).trim().split(/\s+/).slice(0, 2).join('.') : ''));
+        const diagSpin = uploadingNodes().map(n => n.tagName.toLowerCase() + '[' + (n.getAttribute('role') || '') + ']');
+        const sendBtnReady = Boolean(bridgeSendButton());
+        await cleanupGeminiAttachments();
+        if (!useDraft && !automatic) { try { await bridgeClearComposer(bridgeComposer(), key, epoch); } catch {} }
+        throw bridgeError(
+          'ATTACHMENT_UPLOAD_TIMEOUT',
+          `Gemini 图片附件上传超时（期望 ${targetCount}，cards=${diagCards.length}[${diagCards.join(',')}]，spinners=${diagSpin.length}[${diagSpin.join(',')}]，sendBtn=${sendBtnReady}）`
+        );
+      }
+      await bridgeSleep(300);
+    }
     // Gemini Work/Agent creates or enables the send button asynchronously
     // after the editor input event. Wait one full second before locating it.
     if (agentPageAtStart || workModeAtStart) await bridgeSleep(1000);
@@ -1438,7 +1555,7 @@
         return bridgeMessages().find(item => item.role === 'user' &&
           !item.id.includes(':session-') && !priorUsers.has(item.id) &&
           bridgeStripRequiredMention(item.text) === expected);
-      }, 10000);
+      }, Array.isArray(params.attachments) && params.attachments.length ? 25000 : 10000);
     } catch (error) { receiptError = error; }
     if (receipt && timerRun) timerRun.receiptId = receipt.id;
     if (agentPage && localStorage.getItem(agentTimerStopKey(key)) === submissionMarker) {
@@ -1507,7 +1624,7 @@
     }
     bridgeMutation = true;
     commandAgentTimerGuard = params.agentTimerGuard || null;
-    commandDeadline = Math.min(Date.now() + 45000,
+    commandDeadline = Math.min(Date.now() + (Array.isArray(params.attachments) && params.attachments.length ? 85000 : 45000),
       typeof params.deadline === 'number' && Number.isFinite(params.deadline) ? params.deadline : Infinity);
     const epoch = commandEpoch;
     try {

@@ -1,6 +1,6 @@
 (function (root) {
   'use strict';
-  const VERSION = '2.0.80';
+  const VERSION = '2.0.81';
   const SETTINGS_KEY = 'ai-helper:v2:settings';
   const FIXED_COMPLETION_RULE = '任务未完成时，每轮回复末尾列出当前任务关联的 Issue（仓库和编号，没有则写无）、本轮实际进度和下一步。当前窗口 Goal 完成后，只回复“已完成”三个字，不要添加任何其他文字。';
   const DEFAULT_PROMPT = '继续本 Goal：核对最新 Issue、PR、Owner、SHA 和环境，复用成果，直接修复、联调、按授权集成发布。已预授权：通过正式门禁后直接发布私有 GitHub Packages、部署 staging/UAT 及更新最小必要门禁核证/锁文件（如 host-map/host-evidence/lockfile），无需弹选项停下二次确认；仅涉及生产环境部署/写库、不可逆删除或重大架构分叉时才暂停请示。不抢资源、不乱加测试；遇阻留证并推进其他部分。真实业务及独立 QA 通过才 Close，不停在汇报。如果完成你这边直接合并发布并且等待发布后验证，多用子 agent 并行跑';
@@ -121,7 +121,32 @@
     if (/^(开始新聊天|开启新聊天|start (?:a )?new chat|new chat)$/i.test(t)) return 'carry';
     return null;
   }
-  const api = { VERSION, SETTINGS_KEY, DEFAULT_SETTINGS, DEFAULT_PROMPT, FIXED_COMPLETION_RULE, effectivePrompt, FEATURES, CONVERSATION_LOAD_ERROR, normalizeSettings, isChatUrl, isGeminiUrl, isGeminiAgentUrl, isSupportedUrl, pageKey, conversationId, isConversationUrl, isDotUrl, dotIds, dotKey, isDotConversationUrl, isHelperConversationUrl, isHandoffLanding, getEffectiveEnabled, getPageEnabled, normalizeText, hash, draftDigest, pruneConfirmed, compactTranscript, buildPayload, protectedPermission, isAlwaysAllowLabel, isAllowOnceLabel, isDenyLabel, category };
+  function decodeAttachmentsToFiles(attachments = []) {
+    const files = [];
+    if (!Array.isArray(attachments)) return files;
+    for (let idx = 0; idx < attachments.length; idx++) {
+      const item = attachments[idx];
+      if (!item || typeof item.base64 !== 'string' || !item.base64.trim()) continue;
+      const mimeType = typeof item.mimeType === 'string' && /^image\/(?:png|jpeg|webp)$/i.test(item.mimeType)
+        ? item.mimeType.toLowerCase()
+        : 'image/png';
+      const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
+      const filename = typeof item.filename === 'string' && item.filename.trim()
+        ? item.filename.trim().slice(0, 160)
+        : `evidence-${idx + 1}.${ext}`;
+      const bin = atob(item.base64.trim());
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      files.push(new File([bytes], filename, { type: mimeType }));
+    }
+    return files;
+  }
+  function buildFileDataTransfer(files = []) {
+    const dt = new DataTransfer();
+    for (const file of files) dt.items.add(file);
+    return dt;
+  }
+  const api = { VERSION, SETTINGS_KEY, DEFAULT_SETTINGS, DEFAULT_PROMPT, FIXED_COMPLETION_RULE, effectivePrompt, FEATURES, CONVERSATION_LOAD_ERROR, normalizeSettings, isChatUrl, isGeminiUrl, isGeminiAgentUrl, isSupportedUrl, pageKey, conversationId, isConversationUrl, isDotUrl, dotIds, dotKey, isDotConversationUrl, isHelperConversationUrl, isHandoffLanding, getEffectiveEnabled, getPageEnabled, normalizeText, hash, draftDigest, pruneConfirmed, compactTranscript, buildPayload, protectedPermission, isAlwaysAllowLabel, isAllowOnceLabel, isDenyLabel, category, decodeAttachmentsToFiles, buildFileDataTransfer };
   root.AIHelperCore = api;
   if (typeof module !== 'undefined') module.exports = api;
 })(globalThis);

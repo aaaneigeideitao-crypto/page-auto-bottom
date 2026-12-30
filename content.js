@@ -2324,6 +2324,87 @@
     }
     return null;
   }
+  function chatgptAttachmentRoot() {
+    const cur = composer();
+    return cur?.closest('form') || cur?.parentElement?.parentElement || document.body;
+  }
+  function chatgptAttachmentRemoveButtons() {
+    const root = chatgptAttachmentRoot();
+    if (!root) return [];
+    return [...root.querySelectorAll('button[aria-label*="Remove" i], button[aria-label*="移除"], button[aria-label*="删除"], [data-testid*="remove-attachment"], [data-testid*="remove-file"]')].filter(n => !n.closest('article'));
+  }
+  function chatgptAttachmentPreviewCount() {
+    const root = chatgptAttachmentRoot();
+    if (!root) return 0;
+    const removeBtns = chatgptAttachmentRemoveButtons();
+    if (removeBtns.length) return removeBtns.length;
+    const imgs = [...root.querySelectorAll('img[src^="blob:"], img[src*="oaiusercontent"], [data-testid*="attachment-preview"], [data-testid*="file-thumbnail"]')].filter(n => !n.closest('article'));
+    return imgs.length;
+  }
+  function chatgptAttachmentUploading() {
+    const root = chatgptAttachmentRoot();
+    if (!root) return false;
+    return Boolean(root.querySelector('[role="progressbar"], [data-testid*="uploading"], .animate-spin'));
+  }
+  async function clearChatgptDraftAttachments() {
+    for (let pass = 0; pass < 3; pass++) {
+      const btns = chatgptAttachmentRemoveButtons();
+      if (!btns.length) break;
+      for (const b of btns) { try { b.click(); } catch {} }
+      await bridgeSleep(180);
+    }
+  }
+  async function attachImagesToChatgpt(attachments, assertActive) {
+    if (!Array.isArray(attachments) || !attachments.length) return { ok: true, attached: 0 };
+    const files = C.decodeAttachmentsToFiles(attachments);
+    if (!files.length) return { ok: false, code: 'ATTACHMENT_INVALID', error: 'No valid image attachments decoded' };
+    const beforeCount = chatgptAttachmentPreviewCount();
+    const targetCount = beforeCount + files.length;
+    const dt = C.buildFileDataTransfer(files);
+
+    const fileInput = [...document.querySelectorAll('input[type="file"]')].find(
+      node => !node.disabled && (!node.accept || /(?:^|,)\s*(?:image\/\*|image\/png|image\/jpeg|image\/webp|\*\/\*|\.png|\.jpe?g|\.webp)\s*(?:,|$)/i.test(node.accept))
+    );
+    let injectedViaInput = false;
+    if (fileInput) {
+      try {
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        injectedViaInput = true;
+      } catch {}
+    }
+
+    const waitUntil = async (ms) => {
+      const dl = Math.min(assertActive.deadline - 3000, Date.now() + ms);
+      while (Date.now() < dl) {
+        assertActive();
+        if (chatgptAttachmentPreviewCount() >= targetCount && !chatgptAttachmentUploading()) return true;
+        await bridgeSleep(180);
+      }
+      return chatgptAttachmentPreviewCount() >= targetCount && !chatgptAttachmentUploading();
+    };
+
+    let ready = injectedViaInput ? await waitUntil(2200) : false;
+    if (!ready) {
+      const ed = composer();
+      if (!ed) return { ok: false, code: 'ATTACHMENT_INPUT_NOT_FOUND', error: 'ChatGPT composer not found for image paste' };
+      try {
+        ed.focus();
+        const pasteEvt = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+        ed.dispatchEvent(pasteEvt);
+      } catch (err) {
+        if (!injectedViaInput) {
+          return { ok: false, code: 'ATTACHMENT_INPUT_NOT_FOUND', error: `Failed to inject image attachment: ${err?.message || err}` };
+        }
+      }
+      ready = await waitUntil(24_000);
+    }
+    if (!ready) {
+      await clearChatgptDraftAttachments();
+      return { ok: false, code: 'ATTACHMENT_UPLOAD_TIMEOUT', error: `ChatGPT image attachment did not finish uploading (expected ${targetCount}, got ${chatgptAttachmentPreviewCount()})` };
+    }
+    return { ok: true, attached: files.length };
+  }
   async function bridgeSend(params = {}, assertActive = bridgeCommandGuard(params)) {
     assertActive();
     const { authRequired, challengeDetected } = bridgeAuthAndChallenge();
@@ -2364,8 +2445,17 @@
       }
       await bridgeSleep(120);
     }
+    if (Array.isArray(params.attachments) && params.attachments.length) {
+      assertActive();
+      const attRes = await attachImagesToChatgpt(params.attachments, assertActive);
+      if (!attRes.ok) {
+        cleanupDraft();
+        return attRes;
+      }
+      await bridgeSleep(250);
+    }
     let btn = null;
-    const btnDeadline = Math.min(assertActive.deadline - 2000, Date.now() + 12_000);
+    const btnDeadline = Math.min(assertActive.deadline - 2000, Date.now() + (params.attachments?.length ? 22_000 : 12_000));
     for (let i = 0; i < 55; i++) {
       assertActive();
       const currentNode = composer();
