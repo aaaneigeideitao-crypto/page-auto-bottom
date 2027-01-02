@@ -65,7 +65,7 @@
     const associated = node.getAttribute('aria-labelledby');
     const labelled = associated ? associated.split(/\s+/).map(id => document.getElementById(id)?.textContent || '').join(' ') : '';
     const nativeLabels = Array.from(node.labels || []).map(item => item.innerText).join(' ');
-    return C.normalizeText(node.getAttribute('aria-label') || labelled || nativeLabels || node.innerText || node.value || node.getAttribute('title'));
+    return (C.stripButtonShortcut || C.normalizeText)(node.getAttribute('aria-label') || labelled || nativeLabels || node.innerText || node.value || node.getAttribute('title'));
   }
   function always(labelText) { return /^(始终允许|總是允許|总是允许|一律允許|always allow)$/i.test(labelText); }
   function allowed(labelText) { return always(labelText) || /^(允许|允許|允许一次|允許一次|allow|allow once)$/i.test(labelText); }

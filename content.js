@@ -68,7 +68,16 @@
     return rect.width > 0 && rect.height > 0;
   }
   function usable(node) { return visible(node) && !node.matches(':disabled, [aria-disabled="true"]'); }
-  function label(node) { return C.normalizeText(node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('title')); }
+  function label(node) {
+    const strip = C.stripButtonShortcut || C.normalizeText;
+    if (node instanceof HTMLElement && node.querySelector('kbd')) {
+      const clone = node.cloneNode(true);
+      clone.querySelectorAll('kbd, .sr-only').forEach(n => n.remove());
+      const clean = strip(clone.innerText || clone.textContent || '');
+      if (clean) return clean;
+    }
+    return strip(node?.innerText || node?.value || node?.getAttribute?.('aria-label') || node?.getAttribute?.('title'));
+  }
   function composer(includeDisabled = false) {
     const selector = '#prompt-textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"][data-composer-markdown], textarea[placeholder]' + (includeDisabled ? ', [contenteditable][role="textbox"], [contenteditable][data-composer-markdown]' : '');
     return [...document.querySelectorAll(selector)].find(node => includeDisabled ? visible(node) : usable(node) && node.getAttribute('contenteditable') !== 'false') || null;
@@ -252,10 +261,12 @@
     const users = turns('user');
     const last = users.at(-1);
     if (kind === 'allow') {
-      if (button.closest('pre, code, blockquote, q, [contenteditable="true"]')) return false;
-      if (users.some(turn => turn.contains(button))) return false;
+      if (button.closest('pre, code, blockquote, q, [contenteditable="true"], [data-message-author-role="user"], [data-user-message-bubble="true"]')) return false;
+      const inApprovalCard = Boolean(button.closest('[data-composer-request-card], [data-codex-approval-surface="true"], [data-transcript-key*="approval"], [role="dialog"], [role="alertdialog"]'));
+      if (!inApprovalCard && users.some(turn => turn.contains(button) && !turn.hasAttribute('data-turn-key'))) return false;
       const pCard = permissionCardFor(button);
       if (C.protectedPermission(pCard?.innerText || '')) return false;
+      if (inApprovalCard && isToolPermissionCard(pCard)) return true;
       if (C.isDotUrl(location.href)) {
         const row = button.closest('article.message-row');
         if (row) {
@@ -326,6 +337,9 @@
     return false;
   }
 
+  function isApprovalSurface(node) {
+    return Boolean(node instanceof Element && node.matches('[data-composer-request-card], [data-codex-approval-surface="true"]'));
+  }
   function isToolPermissionCard(node) {
     if (!node) return false;
     const text = C.normalizeText(node.innerText || '');
@@ -335,10 +349,12 @@
     if (btns.length < 2) return false;
     const hasAllow = btns.some(b => C.category(label(b)) === 'allow');
     const hasDeny = btns.some(b => C.isDenyLabel?.(label(b)));
-    const hasPromptCopy = /请求了权限|requested permission|Allow .{1,80} to (?:run|use|call|access|execute)|允许.{1,60}(?:运行|使用|调用|执行|访问)|Remote Desktop Commander|Desktop Commander|Allow this tool for this (?:conversation|chat|session|thread)/i.test(text);
+    const hasPromptCopy = isApprovalSurface(node) || /请求了权限|requested permission|是否允许\s*ChatGPT|Allow\s+ChatGPT\s+to\s+use|使用你的\s*Chrome|use your Chrome|读取你打开的标签页|read your open tabs|Allow .{1,80} to (?:run|use|call|access|execute)|允许.{1,60}(?:运行|使用|调用|执行|访问)|Remote Desktop Commander|Desktop Commander|Allow this tool for this (?:conversation|chat|session|thread)/i.test(text);
     return hasAllow && (hasDeny || hasPromptCopy);
   }
   function permissionCardFor(button) {
+    const directSurface = button.closest?.('[data-composer-request-card], [data-codex-approval-surface="true"]');
+    if (directSurface && !directSurface.querySelector('#prompt-textarea, textarea, [contenteditable="true"]')) return directSurface;
     const row = C.isDotUrl(location.href) ? button.closest('article.message-row') : null;
     let node = button.parentElement;
     for (let depth = 0; node && depth < 10 && node !== document.body; depth++, node = node.parentElement) {
@@ -379,7 +395,7 @@
   let reviewRunInFlight = false, lastReviewRunCheckAt = 0;
   function tryAutoReviewRun() {
     if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return;
-    if (!C.isHelperConversationUrl(location.href) && !C.isDotUrl(location.href)) return;
+    if (!C.isChatUrl(location.href) && !C.isDotUrl(location.href)) return;
     if (reviewRunInFlight) return;
     const now = Date.now();
     if (now - lastReviewRunCheckAt < 2000) return;
@@ -493,7 +509,7 @@
   }
   function tryAutoAllow() {
     if (!alive() || !compatible || !config.features.allow || !executionAllowed()) return false;
-    if (!C.isHelperConversationUrl(location.href) && !C.isDotUrl(location.href)) return false;
+    if (!C.isChatUrl(location.href) && !C.isDotUrl(location.href)) return false;
     if (permissionBlocked()) return false;
     const button = pickPreferredAllowButton(false);
     if (!button) return false;

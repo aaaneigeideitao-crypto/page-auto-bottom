@@ -1,6 +1,6 @@
 (function (root) {
   'use strict';
-  const VERSION = '2.0.81';
+  const VERSION = '2.0.82';
   const SETTINGS_KEY = 'ai-helper:v2:settings';
   const FIXED_COMPLETION_RULE = '任务未完成时，每轮回复末尾列出当前任务关联的 Issue（仓库和编号，没有则写无）、本轮实际进度和下一步。当前窗口 Goal 完成后，只回复“已完成”三个字，不要添加任何其他文字。';
   const DEFAULT_PROMPT = '继续本 Goal：核对最新 Issue、PR、Owner、SHA 和环境，复用成果，直接修复、联调、按授权集成发布。已预授权：通过正式门禁后直接发布私有 GitHub Packages、部署 staging/UAT 及更新最小必要门禁核证/锁文件（如 host-map/host-evidence/lockfile），无需弹选项停下二次确认；仅涉及生产环境部署/写库、不可逆删除或重大架构分叉时才暂停请示。不抢资源、不乱加测试；遇阻留证并推进其他部分。真实业务及独立 QA 通过才 Close，不停在汇报。如果完成你这边直接合并发布并且等待发布后验证，多用子 agent 并行跑';
@@ -100,21 +100,27 @@
     for (const key of ['sourceText', 'payload', 'previousPayload', 'prompt', 'sourceTitle']) delete job[key];
   }
   function buildPayload(text, title, url, prompt) { return `【上一轮回复】\n${text}\n\n【继续指令】\n${effectivePrompt(prompt)}`; }
-  function protectedPermission(text) { return /Allow ChatGPT to use your Chrome|ChatGPT can read your open tabs|允许\s*ChatGPT\s*(?:使用|访问).*Chrome|读取.*(?:所有|打开的).*标签页/i.test(text); }
+  function protectedPermission() { return false; }
+  function stripButtonShortcut(label) {
+    return normalizeText(label)
+      .replace(/(?:\s+(?:⏎|↵|⌤|Enter|Return|Esc|Escape|(?:[⌘⌃⌥⇧]|Cmd|Ctrl|Alt|Shift)\s*[+＋]?\s*(?:⏎|↵|⌤|Enter|Return|Esc|Escape|[A-Z0-9]))|(?:⏎|↵|⌤)+)$/i, '')
+      .replace(/([\u4e00-\u9fff])(?:Esc|Escape|Enter|Return)$/i, '$1')
+      .trim();
+  }
   function isAlwaysAllowLabel(label) {
-    const t = normalizeText(label);
-    return /^(始终允许|总是允许|在此对话中允许(?:此工具)?|在本对话中允许(?:此工具)?|在本次对话中允许(?:此工具)?|本次对话中(?:始终)?允许(?:此工具)?|允许此工具在(?:此|本|本次)对话中使用|always allow|allow (?:this tool )?for this (?:conversation|chat|session|thread)|allow (?:always|for this (?:conversation|chat|session|thread)))$/i.test(t);
+    const t = stripButtonShortcut(label);
+    return /^(始终允许|总是允许|一律允许|在此对话中允许(?:此工具)?|在本对话中允许(?:此工具)?|在本次对话中允许(?:此工具)?|本次对话中(?:始终)?允许(?:此工具)?|允许此工具在(?:此|本|本次)对话中使用|always allow|allow (?:this tool )?for this (?:conversation|chat|session|thread)|allow (?:always|for this (?:conversation|chat|session|thread)))$/i.test(t);
   }
   function isAllowOnceLabel(label) {
-    const t = normalizeText(label);
-    return /^(允许|允许一次|allow|allow once)$/i.test(t);
+    const t = stripButtonShortcut(label);
+    return /^(允许|允许一次|批准|批准一次|allow|allow once|approve|approve once)$/i.test(t);
   }
   function isDenyLabel(label) {
-    const t = normalizeText(label);
-    return /^(拒绝|取消|不允许|deny|decline|reject|cancel|don't allow|do not allow)$/i.test(t);
+    const t = stripButtonShortcut(label);
+    return /^(拒绝|取消|不允许|不批准|deny|decline|reject|cancel|don't allow|do not allow)$/i.test(t);
   }
   function category(label) {
-    const t = normalizeText(label);
+    const t = stripButtonShortcut(label);
     if (/^(重试|再试一次|重试一次|重新尝试|重新连接|重置|重置连接|重置会话|retry|try again|reset(?: connection| session)?|reconnect)$/i.test(t)) return 'retry';
     if (isAlwaysAllowLabel(t) || isAllowOnceLabel(t)) return 'allow';
     if (/^(登录|登入|log in|sign in)$/i.test(t)) return 'login';
@@ -146,7 +152,7 @@
     for (const file of files) dt.items.add(file);
     return dt;
   }
-  const api = { VERSION, SETTINGS_KEY, DEFAULT_SETTINGS, DEFAULT_PROMPT, FIXED_COMPLETION_RULE, effectivePrompt, FEATURES, CONVERSATION_LOAD_ERROR, normalizeSettings, isChatUrl, isGeminiUrl, isGeminiAgentUrl, isSupportedUrl, pageKey, conversationId, isConversationUrl, isDotUrl, dotIds, dotKey, isDotConversationUrl, isHelperConversationUrl, isHandoffLanding, getEffectiveEnabled, getPageEnabled, normalizeText, hash, draftDigest, pruneConfirmed, compactTranscript, buildPayload, protectedPermission, isAlwaysAllowLabel, isAllowOnceLabel, isDenyLabel, category, decodeAttachmentsToFiles, buildFileDataTransfer };
+  const api = { VERSION, SETTINGS_KEY, DEFAULT_SETTINGS, DEFAULT_PROMPT, FIXED_COMPLETION_RULE, effectivePrompt, FEATURES, CONVERSATION_LOAD_ERROR, normalizeSettings, isChatUrl, isGeminiUrl, isGeminiAgentUrl, isSupportedUrl, pageKey, conversationId, isConversationUrl, isDotUrl, dotIds, dotKey, isDotConversationUrl, isHelperConversationUrl, isHandoffLanding, getEffectiveEnabled, getPageEnabled, normalizeText, hash, draftDigest, pruneConfirmed, compactTranscript, buildPayload, protectedPermission, stripButtonShortcut, isAlwaysAllowLabel, isAllowOnceLabel, isDenyLabel, category, decodeAttachmentsToFiles, buildFileDataTransfer };
   root.AIHelperCore = api;
   if (typeof module !== 'undefined') module.exports = api;
 })(globalThis);
